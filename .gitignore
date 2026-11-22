@@ -1,0 +1,15 @@
+target/
+**/target/
+*.sqlite
+*.sqlite-journal
+logs/
+replays/
+harness/server/world*/
+harness/server/libraries/
+harness/server/*.jar
+harness/server/*.log
+harness/server/hs_err*
+harness/server/cache/
+harness/server/eula.txt
+.toolchain/
+.DS_Store

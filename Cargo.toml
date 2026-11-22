@@ -1,0 +1,37 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/mc-types",
+]
+
+# The Minecraft client lives in a nested workspace (apps/bot/Cargo.toml) because
+# Azalea + bevy pull a very large dependency tree. Keeping it out of the root
+# workspace means `cargo test` on the core stays fast, and the network-facing
+# code is physically separated from the decision layer.
+exclude = ["apps/bot"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["turanmertkaraca-bit"]
+
+[workspace.dependencies]
+mc-types = { path = "crates/mc-types" }
+mc-belief = { path = "crates/mc-belief" }
+mc-knowledge = { path = "crates/mc-knowledge" }
+mc-perception = { path = "crates/mc-perception" }
+mc-conformance = { path = "crates/mc-conformance" }
+mc-body = { path = "crates/mc-body" }
+mc-brain = { path = "crates/mc-brain" }
+mcbot-sim = { path = "apps/sim" }
+
+# Light dev profiles: this project is developed on a memory-constrained host.
+[profile.dev]
+debug = 1
+incremental = true
+
+[profile.release]
+opt-level = 2
+lto = false
+codegen-units = 16
