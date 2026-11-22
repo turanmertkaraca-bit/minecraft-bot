@@ -3,5 +3,12 @@
 version = 4
 
 [[package]]
+name = "mc-belief"
+version = "0.1.0"
+dependencies = [
+ "mc-types",
+]
+
+[[package]]
 name = "mc-types"
 version = "0.1.0"
