@@ -24,10 +24,28 @@ and covered by tests rather than promised in prose:
 
 ## Status
 
-Under active construction. The core (types, knowledge, belief, perception,
-conformance, body, brain) plus a headless simulator are implemented and tested;
-the live Azalea client adapter is the next milestone. See `docs/` for the design
-and the conformance matrix, and `docs/STATUS.md` for exactly what is done.
+**Read `docs/STATUS.md` first.** This project was built once in full and the
+working copy was destroyed when the host sandbox was recycled. It is being
+rebuilt; four of nine core crates exist today with **130 passing tests**.
+
+Nothing here has run against a live server yet.
+
+The most valuable artefacts in this repository are the documents, because they
+capture knowledge that cost real debugging time to acquire:
+
+| Document | Contents |
+|---|---|
+| [`docs/STATUS.md`](docs/STATUS.md) | Exactly what exists, what is lost, what's next |
+| [`docs/FINDINGS.md`](docs/FINDINGS.md) | **Every bug we hit and its fix**, plus environment traps |
+| [`docs/SPEC.md`](docs/SPEC.md) | Architecture, invariants, data flow, type surfaces |
+| [`docs/REBUILD.md`](docs/REBUILD.md) | Code-level notes to recreate the lost crates |
+| [`docs/CONFORMANCE.md`](docs/CONFORMANCE.md) | Every vanilla/anticheat rule and its verification |
+
+The single most important finding: vanilla converts *integer pixel* mouse deltas
+into rotation, so every rotation a real player emits lies on a regular lattice
+(`(sens*0.6+0.2)^3*8*0.15` degrees per pixel, 0.6144° at default). Emitting
+arbitrary floats is the tell that gets bots caught. `mc-types::MouseLattice` makes
+off-lattice output impossible by construction.
 
 ## Layout
 

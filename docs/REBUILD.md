@@ -1,0 +1,372 @@
+# Rebuild guide
+
+Concrete, code-level notes for recreating the crates that were lost. Written so a
+future session (or a different engineer) can reproduce them without rediscovering
+the bugs in `FINDINGS.md`.
+
+Read `SPEC.md` first for the invariants, then this for the shape of the code.
+
+---
+
+## `mc-conformance` (lost — API was complete)
+
+Two modules: `lib.rs` (hard rules) and `tellcheck.rs` (distribution auditing).
+
+```rust
+// lib.rs
+pub const REACH_SURVIVAL: f64 = 4.5;
+pub const REACH_ENTITY: f64 = 3.0;
+
+pub enum Violation {
+    OutOfReach { distance_cm: u32 },
+    DigUnobserved { pos: BlockPos },
+    DigThroughWall { pos: BlockPos },
+    PlaceNoSupport { pos: BlockPos },
+    PlaceInsideSelf { pos: BlockPos },
+    PlaceOccupied { pos: BlockPos },
+    DigOwnStructure { pos: BlockPos },
+    DigUnbreakable { pos: BlockPos },
+    RotationTooFast { deg_per_tick_x10: u32 },
+}
+
+pub struct Rules {
+    pub reach: f64,                    // 4.5
+    pub max_turn_per_tick: f32,        // 110.0
+    pub require_open_face: bool,       // true
+    pub protect_own_structure: bool,   // true
+}
+
+pub struct Conformance { rules: Rules }
+impl Conformance {
+    pub fn check_dig(&self, b: &Belief, target: BlockPos) -> Result<(), Violation>;
+    pub fn check_place(&self, b: &Belief, target: BlockPos) -> Result<(), Violation>;
+    pub fn check_turn(&self, from_yaw: f32, to_yaw: f32, from_pitch: f32, to_pitch: f32) -> Result<(), Violation>;
+    pub fn open_faces(&self, b: &Belief, pos: &BlockPos) -> usize;
+    pub fn audit(&self, b: &Belief, digs: &[BlockPos], places: &[BlockPos]) -> Vec<Violation>;
+}
+
+pub struct ActionLog {
+    pub digs: Vec<BlockPos>,
+    pub places: Vec<BlockPos>,
+    pub turns: Vec<(f32, f32, f32, f32)>,   // from_yaw, to_yaw, from_pitch, to_pitch
+    pub idle_ticks: BTreeSet<u64>,
+    pub total_ticks: u64,
+    pub violations: Vec<String>,            // must be EMPTY in a passing run
+}
+impl ActionLog { pub fn idle_ratio(&self) -> f64; }
+```
+
+Check order inside `check_dig` matters for the tests: **reach → known-at-all →
+not-open → own-structure → open-face**.
+
+`check_place` order: reach → occupied → inside-self → has-support.
+
+`tellcheck.rs`:
+
+```rust
+pub struct Stat { pub name: &'static str, pub value: f64, pub min: f64, pub max: f64 }
+impl Stat { pub fn passes(&self) -> bool; }
+
+pub struct TellReport { pub stats: Vec<Stat> }
+impl TellReport { pub fn is_clean(&self) -> bool; pub fn failures(&self) -> Vec<&Stat>; pub fn render(&self) -> String; }
+
+pub struct OnlineStats { /* Welford: n, mean, m2 */ }
+impl OnlineStats { pub fn push(&mut self, x: f64); pub fn mean(&self) -> f64; pub fn std_dev(&self) -> f64; }
+
+pub fn analyse(log: &ActionLog, lattice: &MouseLattice) -> TellReport;
+pub fn interval_variance_is_human(intervals_ticks: &[f64]) -> Stat;
+```
+
+Bands used (from `CONFORMANCE.md` B1–B9):
+
+| stat | min | max |
+|---|---|---|
+| `off_lattice_rotation_ratio` | 0 | 1e-6 |
+| `sub_pixel_rotation_ratio` | 0 | 1e-6 |
+| `mean_abs_turn_deg` | 0.5 | 45 |
+| `turn_std_dev_deg` | 0.05 | 200 |
+| `turn_coefficient_of_variation` | 0.05 | 10 |
+| `max_turn_deg_per_tick` | 0 | 110 |
+| `idle_tick_ratio` | 0.02 | 0.95 |
+| `digs_per_100_ticks` | 0 | 40 |
+| `action_interval_coefficient_of_variation` | 0.02 | 10 |
+
+Use Welford's algorithm, not a Vec of samples: a 24-hour run must not grow memory.
+
+---
+
+## `mc-body` (lost — three bug fixes must be carried)
+
+Modules: `rng.rs`, `profile.rs`, `aim.rs`, `walk.rs`, `exec.rs`.
+
+### `rng.rs`
+
+xoshiro256** seeded through SplitMix64. API: `from_seed`, `next_u64`, `next_f64`,
+`range_f64`, `range_i32`, `next_normal` (Box-Muller), `normal_clamped`, `chance`.
+All randomness in the agent goes through this so replays are bit-exact.
+
+### `profile.rs`
+
+```rust
+pub struct ReactionModel { pub median_ms: f64 /*250*/, pub sigma: f64 /*0.28*/, pub min_ms: f64 /*120*/ }
+impl ReactionModel {
+    pub fn sample_ms(&self, rng: &mut Rng) -> f64      // log-normal: median * exp(sigma*z)
+    pub fn sample_alert_ms(&self, rng: &mut Rng) -> f64 // *0.72
+}
+
+pub struct AimProfile {
+    pub gain: f64,               // 0.35
+    pub overshoot_fraction: f64, // 0.14
+    pub overshoot_chance: f64,   // 0.25
+    pub tremor_deg: f64,         // 0.12
+    pub pause_chance: f64,       // 0.18
+    pub pause_ms: (f64, f64),    // (40, 130)
+}
+
+pub struct InputProfile {
+    pub click_interval_ms: (f64, f64), // (90, 220)
+    pub mistake_chance: f64,           // 0.02
+    pub gui_read_ms: (f64, f64),       // (180, 520)
+    pub idle_chance_per_sec: f64,      // 0.06
+    pub idle_ms: (f64, f64),           // (600, 2600)
+}
+
+pub struct WalkProfile {
+    pub waypoint_slack: f64,      // 0.35
+    pub wobble: f64,              // 0.11
+    pub look_around_chance: f64,  // 0.10
+    pub jump_chance: f64,         // 0.04
+    pub sprint_chance: f64,       // 0.35
+}
+
+pub struct HumanProfile { reaction, aim, input, walk }
+impl HumanProfile { pub fn cautious() -> Self }  // slower + more variable
+```
+
+Test that matters: sample 20 000 reaction times and assert **mean > median**
+(right-skewed) and coefficient of variation > 0.2.
+
+### `aim.rs`
+
+```rust
+pub struct AimController { current: Angle, profile: AimProfile, lattice: MouseLattice,
+                           pause_remaining: u32, tremor_phase: f64, overshot: bool }
+pub struct AimStep { new_angle: Angle, yaw_delta: f32, pitch_delta: f32,
+                     paused: bool, error_deg: f32, converged: bool }
+
+impl AimController {
+    pub fn step(&mut self, target: Angle, max_turn_deg: f32, tick_rate: u32, rng: &mut Rng) -> AimStep;
+    pub fn step_at(&mut self, eye: Vec3, target: Vec3, max_turn_deg: f32, tick_rate: u32, rng: &mut Rng) -> AimStep;
+    pub fn tolerance_deg(&self) -> f32; // 1.2
+}
+```
+
+**Non-negotiable details:**
+
+1. Every emitted delta goes through `lattice.quantize(...)`. Never emit a raw float.
+2. Tremor is **scaled by error**: `let scale = (err / 8.0).min(1.0);` — otherwise it
+   is an integrator and the aim random-walks away (FINDINGS #6).
+3. Apply the rate limit before quantising, and reproject the vector if it exceeds
+   `max_turn_deg`.
+
+Tests: reach a target within tolerance in >3 ticks; every delta on-lattice; never
+exceed the cap; delta magnitudes have variation (CoV > 0.05); pauses occur; same
+seed ⇒ identical trace.
+
+### `walk.rs`
+
+```rust
+pub const EYE_HEIGHT: f64 = 1.62;
+
+pub enum Key { Forward, Back, Left, Right, Jump, Sneak, Sprint }
+pub struct Input { pub keys: Vec<Key>, pub use_item: bool, pub attack: bool }
+
+pub struct Walker { profile, waypoint, pause_ticks, wobble_offset, stuck_ticks, last_pos: Option<Vec3> }
+pub struct WalkOutput { pub input: Input, pub look_at: Vec3, pub arrived: bool, pub stuck: bool }
+
+impl Walker { pub fn tick(&mut self, pos: Vec3, path: &[Vec3], rng: &mut Rng, tick_rate: u32) -> WalkOutput; }
+```
+
+**Non-negotiable details:**
+
+1. `look_at` is computed on the **horizontal plane then raised to eye height**.
+   Pointing at foot-level targets makes the agent pitch ~45–70° down and walk into
+   the ground (FINDINGS #7).
+2. Stuck detection uses **position delta from the first tick onwards**:
+   `last_pos: Option<Vec3>`, incremented when `pos.distance_to(prev) < 0.005`,
+   threshold `2 * tick_rate` ticks. Do not gate it on `waypoint > 0`
+   (FINDINGS #8).
+3. Advance waypoints with slack (`waypoint_slack.max(0.25)` horizontally, ≤1.2
+   vertically) so corners are cut like a person's.
+4. Wobble: decaying random walk clamped to ±`profile.wobble`.
+
+Tests: reaches the end of a straight path; idle ratio < 0.35 (not choppy); no
+single idle run > 90 ticks (no freeze); look target is ahead *and* near eye height;
+stuck reported when the position never changes.
+
+### `exec.rs`
+
+```rust
+pub enum Activity { Idle, Walking, Aiming, Digging{progress_ticks,needed}, Placing,
+                    Crafting{ticks_left}, Smelting{ticks_left}, Eating{ticks_left},
+                    Attacking, Done, Failed(String) }
+pub struct Status { pub activity: Activity, pub finished: bool, pub failed: bool, pub note: String }
+pub struct MotorOutput { pub input: Input, pub angle: Angle, pub break_target: Option<BlockPos>,
+                         pub place_target: Option<BlockPos>, pub place_item: Option<ItemId> }
+
+pub struct Body { conformance, log, profile, lattice, aim, walker, current: Option<(Intent, ExecState)> }
+
+impl Body {
+    pub fn begin(&mut self, intent: Intent, b: &Belief, rng: &mut Rng, tick_rate: u32) -> bool;
+    pub fn tick(&mut self, b: &Belief, path: Option<&[Vec3]>, rng: &mut Rng, tick_rate: u32) -> (MotorOutput, Status);
+}
+```
+
+`begin` runs the conformance pre-flight and returns `false` if the intent is
+illegal — the caller must then report failure to the brain so it replans, or the
+agent livelocks.
+
+`tick`, per intent type:
+
+* **Dig** — aim at the block centre until `converged`; then re-validate
+  conformance *every tick* (reach can change as the player drifts); count dig
+  ticks against `break_ticks(block_props, held_tool, MiningConditions::grounded())`
+  from `mc-knowledge`; emit `use_item: true` while digging; finish on the exact
+  tick count.
+* **Place** — aim at the target, re-validate, emit `use_item: true` with
+  `place_target`.
+* **Walk/Explore/Flee** — drive the `Walker`, aim at `look_at`.
+* **Attack** — aim at chest height (`pos.y + 1.2`), not the entity origin.
+* **Eat** — hold use for 32 ticks.
+* **Craft/Smelt** — countdown derived from `InputProfile` timings.
+* **Idle** — finish after `ticks`.
+
+Reaction delay: sample at `begin`, and emit an idle tick until it expires. This is
+what makes "zero reaction time" impossible.
+
+---
+
+## `mc-brain` (lost — `approach_or_dig` is essential)
+
+Modules: `intent.rs`, `progression.rs`, `reflex.rs`, `lib.rs`.
+
+### `intent.rs`
+
+The `Intent` enum as in `SPEC.md`, plus `estimated_ticks()` (a rough lower bound,
+used to expire in-flight intents so a stuck action is reconsidered).
+
+### `progression.rs`
+
+`Milestone` enum in order; `Holdings::read(&Belief)` normalised across log species;
+`current_milestone(&Holdings)` as a pure decision tree; `Needs` budget
+(24 logs, 48 cobble, 32 raw iron…).
+
+Careful: a crafting table counts as available if it is **in the inventory or in
+`base.built` or in a known container** — once placed it leaves the inventory, and
+forgetting that makes the bot craft endless tables.
+
+### `reflex.rs`
+
+`evaluate(&Belief) -> Reflex` with the fixed priority list from `SPEC.md`, and
+`is_night(&Belief)` reading `notes["time_of_day"]` (night is `t % 24000 >= 13000`).
+
+Test ordering explicitly: lava underfoot **and** a visible log ⇒ must flee, not
+chop.
+
+### `lib.rs`
+
+```rust
+impl Brain {
+    pub fn decide(&mut self, b: &Belief) -> Decision;
+    pub fn on_intent_done(&mut self);
+    pub fn on_intent_failed(&mut self);
+    pub fn current_intent(&self) -> Option<&Intent>;
+}
+```
+
+Order inside `decide`: reflexes → in-flight (if not expired) → progression.
+`decide` must be a **pure function of `Belief`** apart from the in-flight record;
+that is what the determinism and blindness tests rely on.
+
+**`approach_or_dig` is not optional.** Without it the brain issues digs at
+unreachable blocks, every one is refused, and it retries the same block forever —
+300+ identical violations in one run (FINDINGS #4).
+
+```rust
+fn approach_or_dig(&self, b: &Belief, id: &BlockId, verb: &str) -> Option<Decision> {
+    let known = b.world.find_known(id);
+    if known.is_empty() { return None; }
+    let eye = b.me.eye_pos();
+    // nearest within REACH -> Dig
+    // otherwise GoTo a position adjacent to the nearest
+}
+```
+
+Also: `find_place_spot` must check reach, openness, not-inside-self, **and** a
+known solid neighbour.
+
+---
+
+## `apps/sim` (lost)
+
+`world.rs` (voxel map + `WorldView`), `player.rs` (physics), `agent.rs` (loop).
+
+`World`: `superflat(size, ground_y, trees)` and `mining_world(...)` seeded with
+deterministic ore; `is_standable`, `surface_y`, `count`.
+
+`PlayerSim`: vanilla-ish constants (`WALK_SPEED 0.2158`, `SPRINT_MULTIPLIER 1.3`,
+`GRAVITY 0.08`, `EYE_HEIGHT 1.62`, `WIDTH 0.6`, `HEIGHT 1.8`). Resolve movement
+**per axis** so the player slides along walls instead of stopping dead, and apply a
+severe air-control penalty so bunny-hopping is not a free speed boost. Enforce
+reach on break and support on place — the simulator must be able to *reject*
+illegal actions, otherwise it cannot catch violations.
+
+`AgentLoop::step` order (this exact order matters):
+
+```
+1. sync self-state from the player
+2. perceive  (immutable borrow of world)
+3. decide
+4. begin body if the intent changed; if refused -> brain.on_intent_failed(), return
+5. build path for movement intents
+6. body.tick
+7. apply: capture block id BEFORE physics; player.step(); then credit drops
+8. brain.on_intent_done/failed
+9. trace + tick++
+```
+
+**Capture drops before `player.step()`** or the inventory stays empty forever
+(FINDINGS #9).
+
+---
+
+## `apps/bot` (never written)
+
+Nested workspace. Only crate allowed to depend on `azalea`.
+
+```rust
+struct AzaleaWorld<'a> { /* client handle */ }
+impl WorldView for AzaleaWorld<'_> {
+    fn block(&self, pos: &BlockPos) -> Option<BlockId>;   // None if chunk unloaded
+    fn entities_near(&self, center: Vec3, radius: f64) -> Vec<(u32, EntityKind, Vec3)>;
+}
+```
+
+Input mapping: `MotorOutput.input.keys` → azalea's movement state; `angle` →
+look rotation (already on-lattice); `use_item`/`attack` → swing; `break_target` →
+start/stop digging. Feed the real `Belief.me` (position, health, inventory) in each
+tick.
+
+Open question to spike first: **can azalea's tick loop be driven externally?**
+Accelerated (4x/8x) testing depends on it, and it may need a vendored patch.
+
+---
+
+## Order of work
+
+1. `mc-conformance` — no dependencies on body/brain; unblocks everything.
+2. `mc-body` — carry the three fixes; tests are cheap and catch the aim/walk bugs.
+3. `mc-brain` — carry `approach_or_dig`.
+4. `apps/sim` — carry the drop-ordering fix.
+5. **Prove progression in the sim** before touching a live server.
+6. `apps/bot` + live harness.
