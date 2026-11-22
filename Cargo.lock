@@ -10,5 +10,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "mc-knowledge"
+version = "0.1.0"
+dependencies = [
+ "mc-types",
+]
+
+[[package]]
 name = "mc-types"
 version = "0.1.0"

@@ -3,6 +3,7 @@ resolver = "2"
 members = [
   "crates/mc-types",
   "crates/mc-belief",
+  "crates/mc-knowledge",
 ]
 
 # The Minecraft client lives in a nested workspace (apps/bot/Cargo.toml) because
