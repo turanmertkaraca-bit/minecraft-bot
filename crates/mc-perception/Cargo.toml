@@ -1,0 +1,9 @@
+[package]
+name = "mc-perception"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mc-types.workspace = true
+mc-belief.workspace = true
