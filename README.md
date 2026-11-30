@@ -26,7 +26,7 @@ and covered by tests rather than promised in prose:
 
 **Read `docs/STATUS.md` first.** This project was built once in full and the
 working copy was destroyed when the host sandbox was recycled. It is being
-rebuilt; four of nine core crates exist today with **130 passing tests**.
+rebuilt; five of nine core crates exist today with **228 passing tests**.
 
 Nothing here has run against a live server yet.
 

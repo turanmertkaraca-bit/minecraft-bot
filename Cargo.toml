@@ -5,6 +5,7 @@ members = [
   "crates/mc-belief",
   "crates/mc-knowledge",
   "crates/mc-perception",
+  "crates/mc-conformance",
 ]
 
 # The Minecraft client lives in a nested workspace (apps/bot/Cargo.toml) because

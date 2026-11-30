@@ -45,6 +45,57 @@ periodic action intervals.
 
 ---
 
+## 1a. Auditing the lattice needs an `f32`-aware tolerance
+
+**The problem.** `MouseLattice::is_on_lattice` uses a fixed tolerance of `1e-5`.
+That is right for a value that came straight out of `delta_for_pixels(n)`, and wrong
+for one **recovered from two absolute angles**, which is all the network — and the
+action log — ever carries.
+
+Recovery is `to - from`, and that subtraction rounds. Near ±180° consecutive `f32`s
+are `1.5e-5` apart, so a delta of exactly `11 * 0.6144 = 6.7584` comes back as
+`6.758377` — an error of **2.3e-5**, more than twice the fixed tolerance. Measured
+over 10⁶ random legal yaw pairs, **0.94% of perfect turns failed
+`is_on_lattice`**. B1's band is `0 .. 1e-6`, so a completely legal trace could
+never pass its own audit.
+
+**The cure.** Compare against a tolerance that scales with the operands:
+`4 * f32::EPSILON * (|from| + |to|).max(1.0)` (`tellcheck::lattice_tolerance`).
+Over the same 10⁶ pairs that gives **zero** false positives, and a quarter-pixel
+forgery (0.1536° — 40 000× the tolerance) is still caught every time. The same
+tolerance decides that a delta recovering as `~1e-6` is *zero* rotation, not
+sub-pixel rotation, which matters because B2's band is also `0 .. 1e-6`.
+
+**Lesson.** "On the lattice" is a statement about the *originating integer*, not
+about a float comparison. Any check that recomputes the delta first must carry the
+arithmetic error of that recomputation with it. Pinned by
+`f32_recovery_error_exceeds_the_naive_lattice_tolerance`,
+`yaw_wrap_does_not_create_a_false_off_lattice_reading` (50 000 turns, zero false
+positives) and `half_pixel_offsets_are_detected_but_f32_noise_is_not`.
+
+---
+
+## 1b. Pitch is clamped, so one tick per sweep is genuinely off-lattice
+
+**The problem.** Vanilla applies the mouse delta to pitch and *then* clamps to
+`[-90, 90]`. A player already at 89.9° who flicks up emits a tick whose delta is
+truncated to 0.1° — which is not a multiple of 0.6144, through no fault of the
+client. A naive `pitch_on_lattice` flags it.
+
+**The cure.** Excuse exactly one thing: a delta that *arrives* on ±90° (within
+`1e-6`, i.e. it is literally what `clamp` returned) while moving toward that
+limit. A turn that overshoots without landing on the limit, or that moves away from
+it, is still audited. The residual hole cannot be closed — the truncated pixels
+were discarded by the client — but it is bounded by B4, the 110°/tick cap, which
+applies to clamped turns too.
+
+**Do not generalise this to yaw.** Yaw wraps rather than clamps, so no information
+is lost, and `yaw_is_never_excused_by_the_clamp_allowance` pins that it gets no
+allowance at all. In the simulator the pitch hole never opens anyway: `mc-body`
+must quantise the delta *before* clamping, so it never emits a truncated step.
+
+---
+
 ## 2. Human timings must be in milliseconds, not ticks
 
 **The problem.** The test harness runs the server at 4x or 8x to speed up soak
@@ -246,10 +297,47 @@ sky behind it.
 * **Background processes do not survive sessions.** Both the toolchain install and
   the project work were lost when the sandbox was recycled. Commit and push after
   every increment; a lost session can otherwise cost hours.
+* **The toolchain still has to be installed by hand on a fresh host.**
+  `static.rust-lang.org/dist/channel-rust-stable.toml` names the current release;
+  fetch the `rustc`, `cargo` and `rust-std` **aarch64-unknown-linux-gnu** dist
+  tarballs for that date, untar, and run each `install.sh --prefix=/usr/local/rust`.
+  Confirmed working at rustc 1.100.1. `cargo` is not on `PATH` until you add
+  `/usr/local/rust/bin`.
 
 ---
 
-## 13. Testing approach that actually caught bugs
+## 13. A rule and its audit are not the same function
+
+**The problem.** `check_turn`, `open_faces` and the `tellcheck` statistics all need
+to answer questions that look identical from outside ("was this turn legal?", "is
+this rotation on the lattice?") but consume *different* data: a rule sees the state
+*before* an action, an audit sees a log *after* it.
+
+**What went wrong in this rebuild, twice.**
+
+1. The lattice audit recomputed deltas from absolute angles and used the naive
+   `is_on_lattice` tolerance — 0.94% false-positive rate on legal traces
+   (see #1a).
+2. `mean_abs_turn_deg` was computed over *all* recorded ticks, including the ones
+   where the agent did not move. Those contribute a 0° turn, which drags the mean
+   under its 0.5° floor — so a *more* human trace (more idling) failed B3. The fix
+   is `is_movement`: count only turns larger than half a pixel.
+
+**The cure, as a habit.** When a check and an audit measure "the same" thing, write
+down which representation each one sees. `mc-conformance` separates them
+deliberately: `lib.rs` answers "may I?" from a `Belief`, `tellcheck.rs` answers
+"did that look human?" from an `ActionLog`, and the two share only `turn_degrees`
+and `lattice_tolerance`. Both are pinned by tests that would fail if they drifted
+apart (`turn_cap_matches_the_aim_controllers_metric`,
+`turn_size_matches_the_angle_metric_used_elsewhere`).
+
+**Detection for the mean-turn case.** If `mean_abs_turn_deg` falls as the agent gets
+*calmer*, the statistic is averaging over stillness. That is a measurement bug, not
+a behaviour bug.
+
+---
+
+## 14. Testing approach that actually caught bugs
 
 * Pin **published vanilla numbers** in tests (break-time table, armour ingot
   costs, harvest tiers) rather than asserting internal consistency.

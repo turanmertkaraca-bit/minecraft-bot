@@ -65,7 +65,9 @@ Deliberate, parameterised imperfection. All values in **milliseconds**:
 
 `tellcheck` measures these distributions from the action log so "looks human" is a
 test result: on-lattice ratio, sub-pixel ratio, turn-size coefficient of
-variation, max turn per tick, idle ratio, action-interval variance.
+variation, max turn per tick, idle ratio, action-interval variance. The nine bands
+are pinned by test, not tuned to make a run pass, and a single failing band fails
+the run.
 
 ## Crate graph
 
@@ -78,7 +80,7 @@ mc-knowledge    -> mc-types        registry, break times, recipes
    |
 mc-perception   -> belief          WorldView -> Belief updates    [sees the world]
    |
-mc-conformance  -> belief          hard rules + tellcheck
+mc-conformance  -> belief, knowledge   hard rules + tellcheck
    |
 mc-body         -> belief, brain   MotorOutput                     [emits input]
    |
@@ -132,6 +134,16 @@ pub enum Intent {
     Smelt { recipe: String, count: u32 }, Equip { item: ItemId }, Eat,
     Attack { entity_id: u32 }, Flee { from: BlockPos }, Explore, Store, Retreat,
 }
+
+// mc-conformance — the gate every action passes before a packet exists
+pub struct Conformance { /* rules, demolition intent */ }
+impl Conformance {
+    pub fn check_dig(&self, b: &Belief, target: BlockPos) -> Result<(), Violation>;
+    pub fn check_place(&self, b: &Belief, target: BlockPos) -> Result<(), Violation>;
+    pub fn check_turn(&self, y0: f32, y1: f32, p0: f32, p1: f32) -> Result<(), Violation>;
+    pub fn audit(&self, b: &Belief, digs: &[BlockPos], places: &[BlockPos]) -> Vec<Violation>;
+}
+// tellcheck: ActionLog -> TellReport { is_clean(), failures(), render() }
 
 // mc-body
 pub struct MotorOutput {

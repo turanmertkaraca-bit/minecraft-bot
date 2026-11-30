@@ -8,9 +8,15 @@ Read `SPEC.md` first for the invariants, then this for the shape of the code.
 
 ---
 
-## `mc-conformance` (lost — API was complete)
+## `mc-conformance` (rebuilt — 90 unit + 8 integration tests)
 
-Two modules: `lib.rs` (hard rules) and `tellcheck.rs` (distribution auditing).
+**Status: done**, at commit `mc-conformance: hard vanilla rules and the tellcheck
+auditor`. The API below is what was specified, and is what was built — with four
+deliberate additions, each marked ▶ and each explained further down.
+
+Two modules: `lib.rs` (hard rules) and `tellcheck.rs` (distribution auditing), plus
+`tests/api.rs` which exercises the documented surface from outside the crate the way
+`mc-body` will.
 
 ```rust
 // lib.rs
@@ -43,6 +49,13 @@ impl Conformance {
     pub fn check_turn(&self, from_yaw: f32, to_yaw: f32, from_pitch: f32, to_pitch: f32) -> Result<(), Violation>;
     pub fn open_faces(&self, b: &Belief, pos: &BlockPos) -> usize;
     pub fn audit(&self, b: &Belief, digs: &[BlockPos], places: &[BlockPos]) -> Vec<Violation>;
+    // ▶ A16 needs a home, and CONFORMANCE.md assigns it to this crate.
+    pub fn check_entity_reach(&self, b: &Belief, pos: Vec3) -> Result<(), Violation>;
+    // ▶ mc-body must hold the button for exactly the vanilla duration (A2).
+    pub fn expected_break_ticks(&self, b: &Belief, target: &BlockPos) -> Option<u32>;
+    // ▶ mc-body re-validates every tick; C3 needs a togglable intent.
+    pub fn with_demolition(self, allow: bool) -> Self;
+    pub fn set_demolition(&mut self, allow: bool);
 }
 
 pub struct ActionLog {
@@ -53,7 +66,13 @@ pub struct ActionLog {
     pub total_ticks: u64,
     pub violations: Vec<String>,            // must be EMPTY in a passing run
 }
-impl ActionLog { pub fn idle_ratio(&self) -> f64; }
+impl ActionLog {
+    pub fn idle_ratio(&self) -> f64;
+    // ▶ FINDINGS #4: a repeated refusal is a livelock, so name it.
+    pub fn worst_repeat(&self) -> Option<(&str, usize)>;
+    // ▶ "Forever" needs every store bounded; violations are never trimmed.
+    pub fn trim_to(&mut self, max_events: usize);
+}
 ```
 
 Check order inside `check_dig` matters for the tests: **reach → known-at-all →
@@ -75,6 +94,11 @@ impl OnlineStats { pub fn push(&mut self, x: f64); pub fn mean(&self) -> f64; pu
 
 pub fn analyse(log: &ActionLog, lattice: &MouseLattice) -> TellReport;
 pub fn interval_variance_is_human(intervals_ticks: &[f64]) -> Stat;
+// ▶ lattice auditing needs a magnitude-aware tolerance (FINDINGS #1a) and pitch
+//   needs a clamp allowance (FINDINGS #1b); these are the primitives for both.
+pub fn lattice_tolerance(from_deg: f32, to_deg: f32) -> f64;
+pub fn yaw_on_lattice(l: &MouseLattice, from_yaw: f32, to_yaw: f32) -> bool;
+pub fn pitch_on_lattice(l: &MouseLattice, from_pitch: f32, to_pitch: f32) -> bool;
 ```
 
 Bands used (from `CONFORMANCE.md` B1–B9):
@@ -92,6 +116,24 @@ Bands used (from `CONFORMANCE.md` B1–B9):
 | `action_interval_coefficient_of_variation` | 0.02 | 10 |
 
 Use Welford's algorithm, not a Vec of samples: a 24-hour run must not grow memory.
+
+### What the rebuild learned (carry these forward)
+
+* **The lattice audit must not use `MouseLattice::is_on_lattice` directly.** It has
+  a fixed `1e-5` tolerance and a delta recovered from two absolute `f32` angles can
+  be off by 2.3e-5, so 0.94% of *legal* turns are rejected. Use
+  `tellcheck::lattice_tolerance`. Full story: FINDINGS #1a.
+* **Pitch needs a clamp allowance, yaw must never get one.** FINDINGS #1b.
+* **Turn statistics must exclude non-movements.** Averaging 0° idle ticks into
+  `mean_abs_turn_deg` makes calmer agents fail B3. FINDINGS #13.
+* **Cadence comes from idle-tick gaps** because the documented `ActionLog` has no
+  per-action timestamps. `mc-body` will have them and should call
+  `interval_variance_is_human` directly.
+* **`is_diggable` is a whitelist, not `break_ticks().is_some()`.** The formula says
+  water is breakable (hardness 100); there is no dig action for it.
+* **Rules are separable from audits.** `Rules::vanilla_only()` exists so a test can
+  prove C1/C3 are ours and not vanilla's; do not fold them into one flag.
+* **`ActionLog` cannot derive `Eq`** — it contains `f32` turns. `PartialEq` only.
 
 ---
 
@@ -364,7 +406,8 @@ Accelerated (4x/8x) testing depends on it, and it may need a vendored patch.
 
 ## Order of work
 
-1. `mc-conformance` — no dependencies on body/brain; unblocks everything.
+1. ~~`mc-conformance` — no dependencies on body/brain; unblocks everything.~~
+   **Done.** 98 tests; see `CONFORMANCE.md` for the rule→test mapping.
 2. `mc-body` — carry the three fixes; tests are cheap and catch the aim/walk bugs.
 3. `mc-brain` — carry `approach_or_dig`.
 4. `apps/sim` — carry the drop-ordering fix.
