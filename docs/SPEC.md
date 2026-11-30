@@ -82,7 +82,7 @@ mc-perception   -> belief          WorldView -> Belief updates    [sees the worl
    |
 mc-conformance  -> belief, knowledge   hard rules + tellcheck
    |
-mc-body         -> belief, brain   MotorOutput                     [emits input]
+mc-body         -> belief, brain, conformance   MotorOutput          [emits input]
    |
 mc-brain        -> belief, knowledge   decide(&Belief) -> Decision [blind]
    |

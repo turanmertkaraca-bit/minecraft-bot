@@ -337,7 +337,86 @@ a behaviour bug.
 
 ---
 
-## 14. Testing approach that actually caught bugs
+## 14. A craft that is only an *animation* never changes the inventory
+
+**The problem.** `mc-body` correctly animates a craft — it spends the GUI read time
+plus per-op time and then reports `Done`. The simulator then did nothing. So the
+agent "crafted planks from logs" every ~70 ticks forever, and its inventory stayed
+exactly as it was. Every milestone above `BasicCrafting` was unreachable.
+
+**Why it was easy to miss.** The body's unit tests pass: the craft *does* take the
+right number of ticks and *does* report completion. The bug only exists in the
+composition — the same shape as FINDINGS #9 (drops read after physics), which is
+the second time an ordering/ownership gap between layers broke progression.
+
+**The cure.** The simulator performs the transaction when the body reports `Done`:
+`apply_recipe_transaction` checks affordability, consumes inputs, adds outputs. The
+body stays a motor layer and the sim stays the thing that owns the world. The
+distinction is the fix: **the body animates, the world mutates.**
+
+**Detection.** "An action completes but nothing changes" — instrument the
+inventory in the end-to-end test, not the activity log.
+
+---
+
+## 15. Three ways a walker freezes, all of them real
+
+The walker itself was fine; the *path feeding it* was not. Each of these produced a
+total freeze, and each looked like a different bug:
+
+1. **A waypoint behind the agent.** The path included the agent's own cell, so the
+   look target and the movement direction disagreed and the agent jittered in place.
+   Fixed by only emitting waypoints at least one cell from the current position.
+2. **Explore picked the *nearest* frontier cell.** That cell is usually adjacent, so
+   the agent "arrived" instantly, re-decided, picked the same cell, forever. Fixed
+   by heading for the far edge of known space.
+3. **The walker tested `reachable` against known-solid *floor*.** Perception fans
+   learn eye-level cells, not every floor cell under them, so *no* cell qualified and
+   the agent could not take a single step. Fixed by requiring only that the cell and
+   the one above it are known open — optimistic about the floor, which is what a
+   player is.
+
+**Lesson.** A walker that is "correct" can still freeze if its input is
+unsatisfiable. When an agent will not move, check whether the *predicate* that
+gates movement can ever be true, before touching the movement code.
+
+---
+
+## 16. Unbounded perception turns the loop quadratic
+
+**The problem.** `Perception` is a `BTreeMap` and `frontier()` scans it. Over a long
+run it grew past 200 000 entries, and every re-decision scanned all of them. The
+simulator went from milliseconds per tick to 20 ms and then worse — a run that
+should take seconds took minutes.
+
+**The cure.** `forget_stale` + `cap_size` every tick (which `SPEC.md` already
+required for "forever"), plus single-pass scans instead of
+`.filter().max_by_key()` chains over the frontier. Memory is now flat at 4096 cells.
+
+**Lesson.** The "unbounded run" requirement is not only about disk or leaks: an
+unbounded *belief* is an unbounded cost in every scan that touches it.
+
+---
+
+## 17. A refusal counter that resets on rejection is not a counter
+
+**The problem.** The livelock guard from FINDINGS #4 was present but useless:
+`refusals` was cleared at the end of every fresh decision, and a refused intent
+*causes* a fresh decision. So the counter never reached its threshold and the agent
+retried the same impossible target forever — which is exactly the 300-violation
+pattern the guard was meant to stop.
+
+**The cure.** Only `on_intent_done` clears it. After three consecutive failures the
+brain refuses to re-issue the exact intent that failed and repositions instead
+(which changes reach and the visible faces, so it is a real change of tactic).
+
+**Lesson.** A guard whose state is reset by the very event it is meant to catch is
+decorative. Write the test that drives the counter to its limit *through* the
+failure path, not by calling the increment directly.
+
+---
+
+## 18. Testing approach that actually caught bugs
 
 * Pin **published vanilla numbers** in tests (break-time table, armour ingot
   costs, harvest tiers) rather than asserting internal consistency.

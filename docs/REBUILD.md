@@ -137,7 +137,7 @@ Use Welford's algorithm, not a Vec of samples: a 24-hour run must not grow memor
 
 ---
 
-## `mc-body` (lost — three bug fixes must be carried)
+## `mc-body` (rebuilt — 58 tests, 3 bug fixes carried)
 
 Modules: `rng.rs`, `profile.rs`, `aim.rs`, `walk.rs`, `exec.rs`.
 
@@ -288,7 +288,7 @@ what makes "zero reaction time" impossible.
 
 ---
 
-## `mc-brain` (lost — `approach_or_dig` is essential)
+## `mc-brain` (rebuilt — 55 tests, `approach_or_dig` present)
 
 Modules: `intent.rs`, `progression.rs`, `reflex.rs`, `lib.rs`.
 
@@ -349,7 +349,7 @@ known solid neighbour.
 
 ---
 
-## `apps/sim` (lost)
+## `apps/sim` (rebuilt — 26 tests, progression proven)
 
 `world.rs` (voxel map + `WorldView`), `player.rs` (physics), `agent.rs` (loop).
 
@@ -406,10 +406,20 @@ Accelerated (4x/8x) testing depends on it, and it may need a vendored patch.
 
 ## Order of work
 
-1. ~~`mc-conformance` — no dependencies on body/brain; unblocks everything.~~
-   **Done.** 98 tests; see `CONFORMANCE.md` for the rule→test mapping.
-2. `mc-body` — carry the three fixes; tests are cheap and catch the aim/walk bugs.
-3. `mc-brain` — carry `approach_or_dig`.
-4. `apps/sim` — carry the drop-ordering fix.
-5. **Prove progression in the sim** before touching a live server.
-6. `apps/bot` + live harness.
+1. ~~`mc-conformance`~~ — **done.** 98 tests; see `CONFORMANCE.md`.
+2. ~~`mc-body`~~ — **done.** 58 tests; all three fixes carried and pinned.
+3. ~~`mc-brain`~~ — **done.** 55 tests; `approach_or_dig` and a working refusal guard.
+4. ~~`apps/sim`~~ — **done.** 26 tests; drop-ordering fix carried.
+5. ~~**Prove progression in the sim**~~ — **done**, to raw iron.
+   `apps/sim/tests/progression.rs` asserts it on the inventory.
+6. `apps/bot` + live harness. **Not started** — the only remaining component.
+
+### Notes for whoever picks up `apps/bot`
+
+* `AgentLoop` is the reference composition. The live client replaces `World` with an
+  Azalea `WorldView`, `PlayerSim` with the real player, and keeps steps 3–6 identical.
+* Every rotation must still go through `Body` — it is the only producer of
+  `MotorOutput.angle`, and therefore the only thing keeping output on-lattice.
+* The known weak spot is **ore search** (`mc-brain`'s branch-mine strategy), not the
+  decision layer or the conformance gate. Fix it with a test that asserts 24 raw
+  iron from a seeded world.

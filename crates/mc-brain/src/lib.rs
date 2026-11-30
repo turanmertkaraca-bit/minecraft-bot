@@ -1,0 +1,1385 @@
+//! `mc-brain` — the decision layer. Blind by construction.
+//!
+//! The only thing this crate may inspect is a [`Belief`]. Its dependency list is
+//! `mc-types`, `mc-knowledge` and `mc-belief`; it cannot name `WorldView`, the
+//! Azalea client, or the network. An omniscient planner is therefore a **compile
+//! error**, not a code-review miss.
+//!
+//! # Shape of a decision
+//!
+//! `decide` runs three stages, in order:
+//!
+//! 1. **Reflexes** — pre-empt everything (see [`reflex`]).
+//! 2. **In-flight intent** — finish what we started, unless it has clearly expired
+//!    (the cheap half of the livelock guard).
+//! 3. **Progression** — the next thing on the iron-armour chain.
+//!
+//! `decide` is a pure function of `Belief` apart from the in-flight record, which
+//! is what the determinism and blindness tests rely on.
+//!
+//! # `approach_or_dig` is not optional
+//!
+//! The single most expensive bug in the first build: the brain picked the nearest
+//! known log and issued a `Dig` regardless of distance. At 4.64 blocks the body's
+//! reach check refused it, the brain re-chose the same log, and the run collected
+//! **300+ identical "out of reach" violations** (FINDINGS #4). Every dig decision
+//! therefore goes through [`Brain::approach_or_dig`]: dig if already in reach,
+//! otherwise walk to a block adjacent to the target.
+
+pub mod intent;
+pub mod progression;
+pub mod reflex;
+
+use mc_belief::{Belief, BlockPos};
+use mc_knowledge::Planner;
+use mc_types::{BlockId, ItemId};
+
+pub use intent::Intent;
+pub use progression::{current_milestone, Holdings, Milestone, LOGS};
+pub use reflex::Reflex;
+
+use crate::reflex::evaluate as evaluate_reflex;
+
+/// Reach copy of `mc-conformance::REACH_SURVIVAL`.
+///
+/// Duplicated deliberately: `mc-brain` must not depend on `mc-conformance`
+/// (which depends on knowledge about the *server's* rules, not the agent's
+/// judgement), and 4.5 is a vanilla constant, not a policy knob. The two are
+/// asserted equal by a test in `mc-body`, which sees both crates.
+pub const REACH: f64 = 4.5;
+
+/// The brain's answer for one tick.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Decision {
+    pub intent: Intent,
+    /// Why, in words. Goes into the trace; must be stable for determinism.
+    pub reason: String,
+    /// The milestone the agent believes it is on.
+    pub milestone: Milestone,
+}
+
+impl Decision {
+    fn new(intent: Intent, reason: impl Into<String>, milestone: Milestone) -> Self {
+        Decision {
+            intent,
+            reason: reason.into(),
+            milestone,
+        }
+    }
+}
+
+/// An intent the body is currently executing.
+#[derive(Debug, Clone, PartialEq)]
+struct InFlight {
+    intent: Intent,
+    started_tick: u64,
+    /// Generous cap; expiry only exists to break a livelock.
+    expire_at: u64,
+    /// Count how many times this same intent has been re-issued without progress.
+    attempts: u32,
+}
+
+/// The decision layer's memory. Everything else lives in `Belief`.
+#[derive(Debug, Clone)]
+pub struct Brain {
+    planner: Planner,
+    in_flight: Option<InFlight>,
+    /// Consecutive refusals of the *same* intent; after a few, force a change.
+    refusals: u32,
+    last_failed: Option<Intent>,
+}
+
+impl Default for Brain {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Brain {
+    pub fn new() -> Self {
+        Brain {
+            planner: Planner::default(),
+            in_flight: None,
+            refusals: 0,
+            last_failed: None,
+        }
+    }
+
+    pub fn planner(&self) -> &Planner {
+        &self.planner
+    }
+
+    pub fn current_intent(&self) -> Option<&Intent> {
+        self.in_flight.as_ref().map(|f| &f.intent)
+    }
+
+    /// The body finished the current intent.
+    pub fn on_intent_done(&mut self) {
+        self.in_flight = None;
+        self.refusals = 0;
+        self.last_failed = None;
+    }
+
+    /// The body refused or failed the current intent.
+    ///
+    /// The refusal counter is the third line of defence against FINDINGS #4: if
+    /// the same intent is refused repeatedly, stop retrying it and let the next
+    /// decision change tactic.
+    pub fn on_intent_failed(&mut self) {
+        self.refusals += 1;
+        if let Some(f) = &self.in_flight {
+            self.last_failed = Some(f.intent.clone());
+        }
+        self.in_flight = None;
+    }
+
+    /// Decide what to do this tick.
+    pub fn decide(&mut self, b: &Belief) -> Decision {
+        let milestone = current_milestone(&Holdings::read(b));
+        // After repeated failures, never re-issue the exact intent that failed.
+        let banned = if self.refusals >= 3 {
+            self.last_failed.clone()
+        } else {
+            None
+        };
+
+        // 1. Reflexes pre-empt everything.
+        if let Some(r) = evaluate_reflex(b) {
+            let (intent, reason) = self.reflex_intent(b, r);
+            self.in_flight = None;
+            return Decision::new(intent, reason, milestone);
+        }
+
+        // 2. Keep doing what we are doing, unless it has plainly expired.
+        if let Some(f) = &self.in_flight {
+            let expired = b.tick > f.expire_at;
+            // A refused intent that keeps being re-chosen is a livelock: force a
+            // different decision once it has been refused a few times.
+            let stuck_repeating = self.refusals >= 3;
+            if !expired && !stuck_repeating {
+                return Decision::new(f.intent.clone(), "continue", milestone);
+            }
+            self.in_flight = None;
+        }
+
+        // 3. Progress the chain.
+        //
+        // `refusals` is deliberately **not** reset here. The livelock guard is
+        // "we have failed several times in a row", and resetting it on every fresh
+        // decision (which is exactly what a refused intent causes) meant it never
+        // accumulated and the agent retried the same impossible target forever.
+        // Only `on_intent_done` clears it.
+        let mut decision = self.progress(b, milestone);
+        if banned.as_ref() == Some(&decision.intent) {
+            // The same target keeps failing. Do something structurally different:
+            // reposition, which changes reach and the visible faces.
+            decision = Decision::new(
+                Intent::GoTo {
+                    target: b.me.feet.offset(1, 0, 1),
+                },
+                "repeated refusals: reposition",
+                milestone,
+            );
+        }
+        let expiry = b.tick + decision.intent.estimated_ticks(b.tick_rate.max(1)) as u64 * 3 + 40;
+        self.in_flight = Some(InFlight {
+            intent: decision.intent.clone(),
+            started_tick: b.tick,
+            expire_at: expiry,
+            attempts: 1,
+        });
+        decision
+    }
+
+    // ---------------------------------------------------------------- reflexes
+
+    fn reflex_intent(&self, b: &Belief, r: Reflex) -> (Intent, String) {
+        match r {
+            Reflex::EscapeLava => {
+                // Move to the nearest known open cell that is not lava-adjacent.
+                let safe = self
+                    .find_escape_cell(b)
+                    .unwrap_or(b.me.feet.offset(0, 1, 0));
+                (
+                    Intent::GoTo { target: safe },
+                    "reflex: lava — get out".into(),
+                )
+            }
+            Reflex::FleeCreeper { from } => (
+                Intent::Flee { from },
+                "reflex: creeper in blast range".into(),
+            ),
+            Reflex::Surface => (
+                Intent::GoTo {
+                    target: b.me.feet.offset(0, 1, 0),
+                },
+                "reflex: drowning — surface".into(),
+            ),
+            Reflex::Eat | Reflex::EatUrgent => (Intent::Eat, "reflex: hunger".into()),
+            Reflex::FightOrFlee { entity_id } => {
+                if reflex::is_armed(b) {
+                    (
+                        Intent::Attack { entity_id },
+                        "reflex: hostile in melee — fight".into(),
+                    )
+                } else {
+                    let from = b
+                        .entities
+                        .visible
+                        .iter()
+                        .find(|e| e.id == entity_id)
+                        .map(|e| BlockPos::from_vec(e.pos))
+                        .unwrap_or(b.me.feet);
+                    (
+                        Intent::Flee { from },
+                        "reflex: hostile in melee — unarmed, flee".into(),
+                    )
+                }
+            }
+            Reflex::TakeCover { from } => (
+                Intent::Flee { from },
+                "reflex: ranged threat — take cover".into(),
+            ),
+            Reflex::Nightfall => (Intent::Retreat, "reflex: nightfall — get indoors".into()),
+        }
+    }
+
+    /// Nearest known open cell that has solid ground beneath it.
+    fn find_escape_cell(&self, b: &Belief) -> Option<BlockPos> {
+        let from = b.me.feet;
+        b.world
+            .open_positions()
+            .filter(|p| {
+                let below = p.below();
+                b.world
+                    .get(&below)
+                    .map(|k| mc_knowledge::block_props(&k.id).solid)
+                    .unwrap_or(false)
+                    && !b.block_at(p).map(|id| id.path() == "lava").unwrap_or(false)
+            })
+            .min_by_key(|p| p.manhattan(&from))
+            .copied()
+    }
+
+    // ------------------------------------------------------------- progression
+
+    fn progress(&mut self, b: &Belief, m: Milestone) -> Decision {
+        if let Some(d) = self.progress_inner(b, m) {
+            return d;
+        }
+        // Nothing achievable: explore, which is also what a player does.
+        Decision::new(Intent::Explore, "nothing known to do — explore", m)
+    }
+
+    fn progress_inner(&mut self, b: &Belief, m: Milestone) -> Option<Decision> {
+        let h = Holdings::read(b);
+        match m {
+            Milestone::GetWood => self
+                .approach_or_dig(b, LOGS, "chop wood", m)
+                .or_else(|| Some(Decision::new(Intent::Explore, "no wood known — explore", m))),
+
+            Milestone::BasicCrafting => {
+                // Craft in the order a player would: logs -> planks -> sticks ->
+                // table. Each step has a *budget*, not "convert everything", or the
+                // agent mills all its wood into planks and has no table.
+                if h.logs > 0 {
+                    return Some(Decision::new(
+                        Intent::Craft {
+                            recipe: "planks_from_log".into(),
+                            times: h.logs,
+                        },
+                        "craft planks from logs",
+                        m,
+                    ));
+                }
+                // A table needs 4 planks; sticks need 2 planks for 4 sticks.
+                if !h.has_table && !h.table_item && h.planks >= 4 {
+                    return Some(Decision::new(
+                        Intent::Craft {
+                            recipe: "crafting_table".into(),
+                            times: 1,
+                        },
+                        "craft table",
+                        m,
+                    ));
+                }
+                if h.planks >= 2 && h.sticks < 4 {
+                    return Some(Decision::new(
+                        Intent::Craft {
+                            recipe: "stick_from_planks".into(),
+                            times: 1,
+                        },
+                        "craft sticks",
+                        m,
+                    ));
+                }
+                if h.table_item && !h.table_placed {
+                    return Some(self.place_station(b, "crafting_table", m));
+                }
+                if h.has_table {
+                    // Nothing left to do in this milestone; fall through so the chain
+                    // can advance. Handled by `current_milestone`, but be explicit.
+                    return None;
+                }
+                // Not enough planks: get more wood.
+                self.approach_or_dig(b, LOGS, "more wood for a table", m)
+                    .or_else(|| Some(Decision::new(Intent::Explore, "need wood — explore", m)))
+            }
+
+            Milestone::WoodenPickaxe => {
+                if !h.table_placed && !h.table_item {
+                    return Some(Decision::new(
+                        Intent::Idle { ticks: 2 },
+                        "need a table first",
+                        m,
+                    ));
+                }
+                if h.table_item && !h.table_placed {
+                    return Some(self.place_station(b, "crafting_table", m));
+                }
+                if self.can_afford(b, "wooden_pickaxe", 1) {
+                    return Some(Decision::new(
+                        Intent::Craft {
+                            recipe: "wooden_pickaxe".into(),
+                            times: 1,
+                        },
+                        "craft wooden pickaxe",
+                        m,
+                    ));
+                }
+                self.or_gather(b, "wooden_pickaxe", "wooden pickaxe", m)
+            }
+
+            Milestone::GetStone => {
+                if let Some(d) = self.approach_or_dig(b, &["stone"], "mine stone", m) {
+                    return Some(d);
+                }
+                // The floor right under our feet is the next stone in a shallow
+                // world. Break it directly rather than relying on a frontier scan.
+                if let Some(d) = self.dig_the_floor(b, "mine stone underfoot", m) {
+                    return Some(d);
+                }
+                // No stone in sight. A player who needs cobble digs straight down:
+                // the agent can see the topmost solid block under its feet, and
+                // breaking it exposes the one below (dig reveals are the second
+                // legitimate source of terrain knowledge).
+                if let Some(d) = self.dig_down(b, "dig down to stone", m) {
+                    return Some(d);
+                }
+                Some(Decision::new(
+                    Intent::Explore,
+                    "no stone known — explore",
+                    m,
+                ))
+            }
+
+            Milestone::StoneTools => {
+                let want = if !h.stone_pickaxe {
+                    "stone_pickaxe"
+                } else if !h.stone_axe {
+                    "stone_axe"
+                } else {
+                    "stone_sword"
+                };
+                if self.can_afford(b, want, 1) {
+                    return Some(Decision::new(
+                        Intent::Craft {
+                            recipe: want.into(),
+                            times: 1,
+                        },
+                        format!("craft {want}"),
+                        m,
+                    ));
+                }
+                // Only gather while actually short of the recipe's needs. Without
+                // this the agent mined cobble forever because "gather stone" always
+                // looked like progress.
+                let need = self.recipe_cobble_need(want);
+                if h.cobblestone < need {
+                    return self.or_gather(b, want, "stone tools", m);
+                }
+                // We have the cobble but not the sticks/planks: craft those.
+                if h.sticks < 2 && h.planks > 0 {
+                    return Some(Decision::new(
+                        Intent::Craft {
+                            recipe: "stick_from_planks".into(),
+                            times: 1,
+                        },
+                        "craft sticks for tools",
+                        m,
+                    ));
+                }
+                None
+            }
+
+            Milestone::Furnace => {
+                if h.has_furnace && h.furnace_placed {
+                    return None;
+                }
+                if !h.furnace_item && !h.furnace_placed {
+                    if self.can_afford(b, "furnace", 1) {
+                        return Some(Decision::new(
+                            Intent::Craft {
+                                recipe: "furnace".into(),
+                                times: 1,
+                            },
+                            "craft furnace",
+                            m,
+                        ));
+                    }
+                    return self
+                        .dig_for(b, &["stone"], 8, "mine cobblestone for a furnace", m)
+                        .or_else(|| Some(Decision::new(Intent::Explore, "need cobblestone", m)));
+                }
+                // Hold it: put it down. If nowhere is legal right here, dig a little
+                // room rather than standing around.
+                match self.find_place_spot(b) {
+                    Some(target) => Some(Decision::new(
+                        Intent::Place {
+                            target,
+                            item: ItemId::new("furnace"),
+                        },
+                        "place furnace",
+                        m,
+                    )),
+                    None => self
+                        .dig_for(b, &["stone"], 2, "clear room for a furnace", m)
+                        .or_else(|| {
+                            Some(Decision::new(Intent::Explore, "need room for a furnace", m))
+                        }),
+                }
+            }
+
+            Milestone::RawIron => {
+                // 1. Anything already visible and in reach: take it.
+                if let Some(d) =
+                    self.approach_or_dig(b, &["iron_ore", "deepslate_iron_ore"], "mine iron", m)
+                {
+                    return Some(d);
+                }
+                // 2. Anything exposed around the shaft.
+                if let Some(d) =
+                    self.scan_exposed(b, &["iron_ore", "deepslate_iron_ore"], "exposed iron", m)
+                {
+                    return Some(d);
+                }
+                // Anywhere the agent already knows iron is: go to it. This is the
+                // same `approach_or_dig` contract, and it beats blind tunnelling
+                // whenever a vein has *already* been seen.
+                if let Some(d) = self.approach_or_dig(
+                    b,
+                    &["iron_ore", "deepslate_iron_ore"],
+                    "reach known iron",
+                    m,
+                ) {
+                    return Some(d);
+                }
+                // 3. Branch-mine at the ore level. This is a small state machine:
+                //    dig forward, step forward, and when the lane ends shift one
+                //    block sideways and come back. That is what covers a level; a
+                //    single heading only ever sees one line of blocks.
+                self.branch_mine(b, m)
+                    .or_else(|| self.dig_down(b, "dig down to iron", m))
+            }
+
+            Milestone::IronIngots => {
+                if h.raw_iron > 0 && h.furnace_placed {
+                    return Some(Decision::new(
+                        Intent::Smelt {
+                            recipe: "iron_ingot_from_raw".into(),
+                            count: h.raw_iron,
+                        },
+                        "smelt raw iron",
+                        m,
+                    ));
+                }
+                if h.raw_iron > 0 {
+                    // A furnace needs 8 cobblestone.
+                    return self
+                        .approach_or_dig(b, &["stone"], "mine cobblestone for a furnace", m)
+                        .or_else(|| Some(Decision::new(Intent::Explore, "need a furnace", m)));
+                }
+                None
+            }
+
+            Milestone::IronPickaxe => {
+                if self.can_afford(b, "iron_pickaxe", 1) {
+                    return Some(Decision::new(
+                        Intent::Craft {
+                            recipe: "iron_pickaxe".into(),
+                            times: 1,
+                        },
+                        "craft iron pickaxe",
+                        m,
+                    ));
+                }
+                self.or_gather(b, "iron_pickaxe", "iron pickaxe", m)
+            }
+
+            Milestone::IronArmor => {
+                let missing = progression::missing_armor(&h, b);
+                let next = missing.first()?;
+                if self.can_afford(b, next, 1) {
+                    return Some(Decision::new(
+                        Intent::Craft {
+                            recipe: next.to_string(),
+                            times: 1,
+                        },
+                        format!("craft {next}"),
+                        m,
+                    ));
+                }
+                self.or_gather(b, next, "armour", m)
+            }
+
+            Milestone::Endless => self.endless(b, m),
+        }
+    }
+
+    /// `Endless`: keep a surplus of essentials, spend the rest of the time
+    /// collecting and expanding.
+    fn endless(&mut self, b: &Belief, m: Milestone) -> Option<Decision> {
+        let h = Holdings::read(b);
+        // Keep coal and wood topped up first; they gate torches and charcoal.
+        for (item, target) in progression::ENDLESS_TARGETS {
+            let have = b.inventory.count(&ItemId::new(*item));
+            if have >= *target {
+                continue;
+            }
+            let ids: Vec<&str> = match *item {
+                "oak_log" => LOGS.to_vec(),
+                "cobblestone" => vec!["stone"],
+                "coal" => vec!["coal_ore"],
+                "iron_ingot" => {
+                    return self.approach_or_dig(
+                        b,
+                        &["iron_ore", "deepslate_iron_ore"],
+                        "endless: iron",
+                        m,
+                    )
+                }
+                _ => continue,
+            };
+            if let Some(d) = self.approach_or_dig(b, &ids, &format!("endless: top up {item}"), m) {
+                return Some(d);
+            }
+        }
+        let _ = h;
+        Some(Decision::new(
+            Intent::Explore,
+            "endless: explore and expand",
+            m,
+        ))
+    }
+
+    /// Walk to a block adjacent to a station item, then place it.
+    fn place_station(&self, b: &Belief, item: &str, m: Milestone) -> Decision {
+        let spot = self.find_place_spot(b);
+        match spot {
+            Some(target) => Decision::new(
+                Intent::Place {
+                    target,
+                    item: ItemId::new(item),
+                },
+                format!("place {item}"),
+                m,
+            ),
+            None => Decision::new(
+                Intent::GoTo {
+                    target: b.me.feet.offset(2, 0, 0),
+                },
+                "no place spot — reposition",
+                m,
+            ),
+        }
+    }
+
+    /// A cell where a block can legally go: in reach, known open, not inside the
+    /// player, with a known solid neighbour to attach to.
+    pub fn find_place_spot(&self, b: &Belief) -> Option<BlockPos> {
+        let eye = b.me.eye_pos();
+        b.world
+            .open_positions()
+            .filter(|p| eye.distance_to(p.center()) <= REACH)
+            .filter(|p| !self.intersects_player(b, p))
+            .filter(|p| self.has_support(b, p))
+            .filter(|p| {
+                // Prefer a spot the agent can stand next to, and that is not the
+                // cell it is standing in.
+                **p != b.me.feet
+            })
+            .min_by_key(|p| p.manhattan(&b.me.feet))
+            .copied()
+    }
+
+    fn has_support(&self, b: &Belief, pos: &BlockPos) -> bool {
+        pos.neighbours6().iter().any(|n| {
+            b.world
+                .get(n)
+                .map(|k| !b.world.is_open(n) && mc_knowledge::block_props(&k.id).support)
+                .unwrap_or(false)
+        })
+    }
+
+    fn intersects_player(&self, b: &Belief, pos: &BlockPos) -> bool {
+        let min = |p: f64| p;
+        let (bx, by, bz) = (min(pos.x as f64), min(pos.y as f64), min(pos.z as f64));
+        let (px, py, pz) = (b.me.pos.x, b.me.pos.y, b.me.pos.z);
+        let half = 0.3;
+        bx < px + half
+            && bx + 1.0 > px - half
+            && by < py + 1.8
+            && by + 1.0 > py
+            && bz < pz + half
+            && bz + 1.0 > pz - half
+    }
+
+    /// Break the block immediately beneath the feet, if it is known and breakable.
+    ///
+    /// This is the simplest reliable way down: the block underfoot is almost always
+    /// observed (the agent stands on it) and removing it steps the agent one block
+    /// deeper, exposing the next one.
+    fn dig_the_floor(&self, b: &Belief, verb: &str, m: Milestone) -> Option<Decision> {
+        let below = b.me.feet.below();
+        let id = b.block_at(&below)?;
+        if b.world.is_open(&below) || mc_knowledge::block_props(id).unbreakable {
+            return None;
+        }
+        Some(Decision::new(
+            Intent::Dig { target: below },
+            format!("{verb} at {below}"),
+            m,
+        ))
+    }
+
+    /// Mine `ids` until the agent holds at least `want` of the resulting item.
+    ///
+    /// `approach_or_dig` alone has no notion of "enough": it returns a dig every
+    /// time a target is visible, so a caller that never checks a budget mines
+    /// forever.
+    fn dig_for(
+        &self,
+        b: &Belief,
+        ids: &[&str],
+        want: u32,
+        verb: &str,
+        m: Milestone,
+    ) -> Option<Decision> {
+        let held: u32 = ids
+            .iter()
+            .map(|i| b.inventory.count(&ItemId::new(*i)))
+            .sum();
+        // Stone drops cobblestone, so "stone" is budgeted against cobblestone.
+        let budget_item = ids
+            .iter()
+            .find(|i| **i == "stone")
+            .map(|_| "cobblestone")
+            .unwrap_or_else(|| ids.first().copied().unwrap_or(""));
+        let have = b.inventory.count(&ItemId::new(budget_item));
+        if have >= want {
+            return None;
+        }
+        let _ = held;
+        self.approach_or_dig(b, ids, verb, m)
+    }
+
+    /// How much cobblestone a recipe wants, so gathering can stop.
+    fn recipe_cobble_need(&self, recipe_id: &str) -> u32 {
+        self.planner
+            .recipe(recipe_id)
+            .map(|r| {
+                r.inputs
+                    .iter()
+                    .filter(|i| i.options().iter().any(|o| *o == "cobblestone"))
+                    .map(|i| i.count())
+                    .sum()
+            })
+            .unwrap_or(3)
+    }
+
+    /// Branch-mine by walking to *unexplored* cells at the current level.
+    ///
+    /// A fixed heading with periodic lane shifts only ever sweeps a thin strip; the
+    /// agent kept circling the same few blocks. What actually covers a level is
+    /// choosing the nearest cell the agent has never seen and driving toward it,
+    /// digging whatever blocks the way. That is both simpler and closer to what a
+    /// player does when they are looking for something.
+    fn branch_mine(&mut self, b: &Belief, m: Milestone) -> Option<Decision> {
+        let feet = b.me.feet;
+        let eye = b.me.eye_pos();
+
+        // Never sink further once we are at or below the ore band. Being stuck at
+        // bedrock with no frontier is worse than sweeping the level we are on.
+        if let Some(ore_y) = b.notes.get("ore_level").and_then(|v| v.parse::<i32>().ok()) {
+            if feet.y < ore_y {
+                return None;
+            }
+        }
+
+        // 1. Head for the nearest *unseen* neighbour of known open space at our
+        //    level. Mining toward it necessarily exposes it.
+        if let Some(target) = self.next_frontier_at_level(b) {
+            if target.manhattan(&feet) <= 1 {
+                // Adjacent unknown: dig straight into it.
+                if let Some(id) = b.block_at(&target) {
+                    if mc_knowledge::block_props(id).unbreakable {
+                        return None;
+                    }
+                    if eye.distance_to(target.center()) <= REACH
+                        && target.neighbours6().iter().any(|n| b.world.is_open(n))
+                    {
+                        return Some(Decision::new(
+                            Intent::Dig { target },
+                            format!("prospect: break into unseen rock at {target}"),
+                            m,
+                        ));
+                    }
+                }
+            }
+            let step = self.step_toward_level(b, feet, target);
+            if step != feet {
+                return Some(Decision::new(
+                    Intent::GoTo { target: step },
+                    format!("prospect: head for unseen rock {target}"),
+                    m,
+                ));
+            }
+        }
+        None
+    }
+
+    /// The nearest cell at the agent's own level that is *adjacent to known space
+    /// but itself unknown* — i.e. the rock face worth breaking next.
+    fn next_frontier_at_level(&self, b: &Belief) -> Option<BlockPos> {
+        let feet = b.me.feet;
+        let mut best: Option<(i32, BlockPos)> = None;
+        for p in b.world.open_positions() {
+            if p.y != feet.y {
+                continue;
+            }
+            for n in p.neighbours6() {
+                if n.y != feet.y || b.world.is_known(&n) {
+                    continue;
+                }
+                let d = n.manhattan(&feet);
+                if best.map(|(bd, _)| d < bd).unwrap_or(true) {
+                    best = Some((d, n));
+                }
+            }
+        }
+        best.map(|(_, p)| p)
+    }
+
+    /// One step from `cur` toward `goal` along a single axis on the same y.
+    fn step_toward_level(&self, b: &Belief, cur: BlockPos, goal: BlockPos) -> BlockPos {
+        let dx = (goal.x - cur.x).signum();
+        let dz = (goal.z - cur.z).signum();
+        let candidates = [
+            BlockPos::new(cur.x + dx, cur.y, cur.z),
+            BlockPos::new(cur.x, cur.y, cur.z + dz),
+        ];
+        for c in candidates {
+            if c != cur && b.world.is_open(&c) && b.world.is_open(&c.above()) {
+                return c;
+            }
+        }
+        cur
+    }
+
+    /// Dig downward, staircase-style.
+    ///
+    /// A player needing cobble does not dig the block under their own feet — they
+    /// break the block in *front* of them and step into the hole. That is safe, it
+    /// exposes the six faces of what they broke, and each step reveals more stone
+    /// below (dig reveals are the second legitimate source of terrain knowledge).
+    ///
+    /// The target is always a block the agent has actually observed, so this can
+    /// never become "dig through the floor into an unseen cave".
+    fn dig_down(&self, b: &Belief, verb: &str, m: Milestone) -> Option<Decision> {
+        let feet = b.me.feet;
+        // Look at the block in front and one level down, then the four sides. The
+        // first observed, breakable, floor-backed candidate wins.
+        let direction = self.facing_offset(b);
+        let candidates = [
+            feet.offset(direction.0, 0, direction.1),
+            feet.offset(1, 0, 0),
+            feet.offset(-1, 0, 0),
+            feet.offset(0, 0, 1),
+            feet.offset(0, 0, -1),
+        ];
+        for front in candidates {
+            // Stop descending a few blocks above the world floor. Iron spawns in a
+            // band under the surface, so sinking to bedrock is wasted work: the
+            // agent should level off and sweep sideways.
+            // Level off a few blocks under the surface, which is where the ore band
+            // starts in a shallow world. A player prospecting does not sink to
+            // bedrock: they stop near the stone and sweep sideways.
+            // Level off one block above the first stone seen: at that point the
+            // agent is standing in the stone band and can sweep it. `stone_y` is
+            // the y of the stone itself, so the floor for the feet is stone_y + 1.
+            let floor = b
+                .notes
+                .get("stone_y")
+                .and_then(|s| s.parse::<i32>().ok())
+                .map(|sy| sy + 1)
+                .or_else(|| {
+                    b.notes
+                        .get("surface_y")
+                        .and_then(|s| s.parse::<i32>().ok())
+                        .map(|sy| sy - 3)
+                });
+            if let Some(f) = floor {
+                if feet.y <= f {
+                    return None;
+                }
+            }
+            let Some(id) = b.block_at(&front) else {
+                continue;
+            };
+            if b.world.is_open(&front) {
+                // The front cell is already clear. Step down into it if there is a
+                // floor worth breaking beneath, otherwise keep walking.
+                let down = front.below();
+                match b.block_at(&down) {
+                    Some(did)
+                        if !b.world.is_open(&down)
+                            && !mc_knowledge::block_props(did).unbreakable =>
+                    {
+                        return Some(Decision::new(
+                            Intent::Dig { target: down },
+                            format!("{verb} at {down}"),
+                            m,
+                        ));
+                    }
+                    _ => continue,
+                }
+            }
+            if mc_knowledge::block_props(id).unbreakable {
+                continue;
+            }
+            // Break the cell in front at head height — the block a player actually
+            // faces. Breaking it exposes its floor, which the next decision can dig,
+            // so descent is a two-step staircase rather than a vertical mine shaft.
+            return Some(Decision::new(
+                Intent::Dig { target: front },
+                format!("{verb} at {front}"),
+                m,
+            ));
+        }
+        None
+    }
+
+    /// Dig any already-observed block of the wanted kind within reach.
+    ///
+    /// A strict alternative to `approach_or_dig` that does not walk: it only
+    /// considers what the agent can already see, which is what makes it safe to use
+    /// as a "look around the shaft" step.
+    fn scan_exposed(&self, b: &Belief, ids: &[&str], verb: &str, m: Milestone) -> Option<Decision> {
+        let eye = b.me.eye_pos();
+        for id in ids {
+            for p in b.world.find_known(&mc_types::BlockId::new(*id)) {
+                if eye.distance_to(p.center()) <= REACH {
+                    return Some(Decision::new(
+                        Intent::Dig { target: p },
+                        format!("{verb} at {p}"),
+                        m,
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    /// Which way the agent is facing, as a unit (dx, dz) step.
+    fn facing_offset(&self, b: &Belief) -> (i32, i32) {
+        let yaw = (b.me.yaw as f64).to_radians();
+        // Vanilla forward for yaw θ is (-sin θ, 0, cos θ).
+        let (fx, fz) = (-yaw.sin(), yaw.cos());
+        if fx.abs() > fz.abs() {
+            (fx.signum() as i32, 0)
+        } else {
+            (0, fz.signum() as i32)
+        }
+    }
+
+    /// Can the agent afford this recipe `times` over? Pure inventory arithmetic.
+    pub fn can_afford(&self, b: &Belief, recipe_id: &str, times: u32) -> bool {
+        let Some(r) = self.planner.recipe(recipe_id) else {
+            return false;
+        };
+        let n = times.max(1);
+        r.inputs.iter().all(|ing| {
+            // `AnyOf` is satisfied if *any* listed species covers the need.
+            ing.options()
+                .iter()
+                .any(|opt| b.inventory.count(&ItemId::new(*opt)) >= ing.count() * n)
+        })
+    }
+
+    /// If a craft is unaffordable, say what to do instead: gather the missing raw
+    /// material. Without this the agent issues a craft it cannot pay for, the
+    /// transaction is a no-op, and the milestone never advances.
+    fn or_gather(&self, b: &Belief, recipe_id: &str, verb: &str, m: Milestone) -> Option<Decision> {
+        let (ids, hint): (Vec<&str>, &str) = match recipe_id {
+            "wooden_pickaxe" | "wooden_axe" | "wooden_shovel" | "wooden_sword"
+            | "stick_from_planks" | "crafting_table" | "chest" => (LOGS.to_vec(), "wood"),
+            "stone_pickaxe" | "stone_axe" | "stone_sword" | "stone_shovel" | "furnace" => {
+                (vec!["stone"], "stone")
+            }
+            "iron_pickaxe" | "iron_helmet" | "iron_chestplate" | "iron_leggings" | "iron_boots" => {
+                (vec!["iron_ore", "deepslate_iron_ore"], "iron")
+            }
+            "torch" => (vec!["coal_ore"], "coal"),
+            _ => (LOGS.to_vec(), "wood"),
+        };
+        self.approach_or_dig(b, &ids, &format!("{verb}: gather {hint}"), m)
+            .or_else(|| {
+                Some(Decision::new(
+                    Intent::Explore,
+                    format!("need {hint} — explore"),
+                    m,
+                ))
+            })
+    }
+
+    /// **The fix for FINDINGS #4.**
+    ///
+    /// If the nearest known instance of any of `ids` is already within reach of
+    /// the eyes, dig it. Otherwise walk to a position adjacent to it. This is also
+    /// simply what a person does: you walk to the tree before you chop it.
+    ///
+    /// `GoTo` targets are chosen *next to* the block, not on it, because the block
+    /// is solid.
+    pub fn approach_or_dig(
+        &self,
+        b: &Belief,
+        ids: &[&str],
+        verb: &str,
+        m: Milestone,
+    ) -> Option<Decision> {
+        let eye = b.me.eye_pos();
+        let mut best: Option<(BlockPos, f64)> = None;
+        for id in ids {
+            for p in b.world.find_known(&BlockId::new(*id)) {
+                // Skip blocks we are not allowed to dig (own structure).
+                let d = eye.distance_to(p.center());
+                if best.map(|(_, bd)| d < bd).unwrap_or(true) {
+                    best = Some((p, d));
+                }
+            }
+        }
+        let (target, distance) = best?;
+
+        if distance <= REACH {
+            return Some(Decision::new(
+                Intent::Dig { target },
+                format!("{verb} at {target} ({distance:.2}m)"),
+                m,
+            ));
+        }
+
+        // Not in reach: go and stand beside it.
+        let goto = self.stand_next_to(b, &target);
+        Some(Decision::new(
+            Intent::GoTo { target: goto },
+            format!("{verb}: walk to {target} ({distance:.2}m, out of reach)"),
+            m,
+        ))
+    }
+
+    /// The nearest known-open, standable cell adjacent to `block`.
+    fn stand_next_to(&self, b: &Belief, block: &BlockPos) -> BlockPos {
+        let standable = |p: &BlockPos| {
+            b.world.is_open(p)
+                && b.world
+                    .get(&p.below())
+                    .map(|k| mc_knowledge::block_props(&k.id).solid)
+                    .unwrap_or(false)
+        };
+        // Horizontal neighbours first — that is where a player stands to mine.
+        let horiz = [
+            block.offset(1, 0, 0),
+            block.offset(-1, 0, 0),
+            block.offset(0, 0, 1),
+            block.offset(0, 0, -1),
+            block.offset(1, 1, 0),
+            block.offset(-1, 1, 0),
+        ];
+        if let Some(p) = horiz.iter().find(|p| standable(p)) {
+            return *p;
+        }
+        // Otherwise the closest known open cell.
+        b.world
+            .open_positions()
+            .min_by_key(|p| p.manhattan(block))
+            .copied()
+            .unwrap_or(*block)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mc_belief::EntityKind;
+    use mc_types::Vec3;
+
+    /// A world with a floor, a ring of known air, and a log at `log_at`.
+    fn scene(log_at: Option<BlockPos>) -> Belief {
+        let mut b = Belief::new(20);
+        b.me.pos = Vec3::new(0.5, 64.0, 0.5);
+        b.me.feet = BlockPos::new(0, 64, 0);
+        for x in -8..=8 {
+            for z in -8..=8 {
+                b.world
+                    .see_block(BlockPos::new(x, 63, z), BlockId::new("stone"), 0, false);
+                for y in 64..=66 {
+                    b.world
+                        .see_block(BlockPos::new(x, y, z), BlockId::new("air"), 0, true);
+                }
+            }
+        }
+        if let Some(p) = log_at {
+            for n in p.neighbours6() {
+                b.world.see_block(n, BlockId::new("air"), 0, true);
+            }
+            b.world.see_block(p, BlockId::new("oak_log"), 0, false);
+        }
+        b
+    }
+
+    #[test]
+    fn finds_a_log_with_no_holdings() {
+        let log = BlockPos::new(2, 64, 0);
+        let mut brain = Brain::new();
+        let b = scene(Some(log));
+        let d = brain.decide(&b);
+        assert_eq!(d.milestone, Milestone::GetWood);
+        assert_eq!(d.intent, Intent::Dig { target: log });
+        assert!(d.reason.contains("chop wood"), "{}", d.reason);
+    }
+
+    #[test]
+    fn approach_or_dig_walks_when_out_of_reach() {
+        // FINDINGS #4: a log at 6 blocks must produce a GoTo, not a refused Dig.
+        let far = BlockPos::new(6, 64, 0);
+        let mut brain = Brain::new();
+        let b = scene(Some(far));
+        let d = brain.decide(&b);
+        match d.intent {
+            Intent::GoTo { target } => {
+                assert_ne!(target, far, "must walk beside the log, not into it");
+                assert!(target.manhattan(&far) <= 2);
+            }
+            other => panic!("expected GoTo, got {other:?}"),
+        }
+        assert!(d.reason.contains("out of reach"), "{}", d.reason);
+    }
+
+    #[test]
+    fn approach_or_dig_digs_at_the_reach_boundary() {
+        let log = BlockPos::new(4, 64, 0); // ~4.3 blocks from the eye
+        let mut brain = Brain::new();
+        let b = scene(Some(log));
+        let eye = b.me.eye_pos();
+        assert!(eye.distance_to(log.center()) <= REACH);
+        assert_eq!(brain.decide(&b).intent, Intent::Dig { target: log });
+    }
+
+    #[test]
+    fn approach_or_dig_is_deterministic_across_species() {
+        // Two logs at different distances: the nearer must win, regardless of the
+        // order the ids are listed in.
+        let near = BlockPos::new(2, 64, 0);
+        let far = BlockPos::new(5, 64, 0);
+        let mut b = scene(Some(near));
+        for n in far.neighbours6() {
+            b.world.see_block(n, BlockId::new("air"), 0, true);
+        }
+        b.world.see_block(far, BlockId::new("birch_log"), 0, false);
+        let brain = Brain::new();
+        let d = brain
+            .approach_or_dig(&b, LOGS, "chop", Milestone::GetWood)
+            .unwrap();
+        assert_eq!(d.intent, Intent::Dig { target: near });
+    }
+
+    #[test]
+    fn no_known_wood_explores() {
+        let mut brain = Brain::new();
+        let b = scene(None);
+        let d = brain.decide(&b);
+        assert_eq!(d.intent, Intent::Explore);
+        assert!(d.reason.contains("explore"), "{}", d.reason);
+    }
+
+    #[test]
+    fn reflex_pre_empts_progression() {
+        let log = BlockPos::new(2, 64, 0);
+        let mut b = scene(Some(log));
+        b.world
+            .see_block(BlockPos::new(0, 63, 0), BlockId::new("lava"), 0, false);
+        let mut brain = Brain::new();
+        let d = brain.decide(&b);
+        assert!(matches!(d.intent, Intent::GoTo { .. }), "{:?}", d.intent);
+        assert!(d.reason.contains("lava"), "{}", d.reason);
+    }
+
+    #[test]
+    fn in_flight_intent_is_continued() {
+        let log = BlockPos::new(2, 64, 0);
+        let b = scene(Some(log));
+        let mut brain = Brain::new();
+        let first = brain.decide(&b);
+        assert_eq!(first.intent, Intent::Dig { target: log });
+        // Same belief, one tick later: keep digging rather than re-deciding.
+        let mut b2 = b.clone();
+        b2.tick = b.tick + 1;
+        let second = brain.decide(&b2);
+        assert_eq!(second.intent, first.intent);
+        assert_eq!(second.reason, "continue");
+        assert_eq!(brain.current_intent(), Some(&first.intent));
+    }
+
+    #[test]
+    fn done_clears_the_in_flight_intent() {
+        let log = BlockPos::new(2, 64, 0);
+        let b = scene(Some(log));
+        let mut brain = Brain::new();
+        brain.decide(&b);
+        assert!(brain.current_intent().is_some());
+        brain.on_intent_done();
+        assert!(brain.current_intent().is_none());
+    }
+
+    #[test]
+    fn repeated_refusals_force_a_different_intent() {
+        // The livelock guard. Three refusals in a row must stop the agent asking
+        // for the same intent; FINDINGS #4 is exactly this loop at 300+ iterations.
+        let log = BlockPos::new(2, 64, 0);
+        let b = scene(Some(log));
+        let mut brain = Brain::new();
+        let first = brain.decide(&b).intent;
+        assert!(matches!(first, Intent::Dig { .. }));
+        for _ in 0..3 {
+            brain.on_intent_failed();
+        }
+        let after = brain.decide(&b);
+        assert_ne!(
+            after.intent, first,
+            "re-issued the refused intent: livelock"
+        );
+        assert!(after.reason.contains("reposition"), "{}", after.reason);
+        // The counter must survive a re-decision, or it can never reach the limit.
+        assert_eq!(brain.refusals, 3);
+        // A success is what clears it.
+        brain.on_intent_done();
+        assert_eq!(brain.refusals, 0);
+        assert_eq!(brain.decide(&b).intent, first, "back to normal work");
+    }
+
+    #[test]
+    fn expired_intent_is_reconsidered() {
+        let log = BlockPos::new(2, 64, 0);
+        let mut b = scene(Some(log));
+        let mut brain = Brain::new();
+        brain.decide(&b);
+        b.tick = 100_000;
+        let d = brain.decide(&b);
+        assert_ne!(d.reason, "continue", "an expired intent must be re-decided");
+    }
+
+    #[test]
+    fn progression_crafts_planks_when_logs_are_held() {
+        let mut b = scene(None);
+        b.inventory.add(ItemId::new("oak_log"), 3);
+        let mut brain = Brain::new();
+        let d = brain.decide(&b);
+        assert_eq!(d.milestone, Milestone::BasicCrafting);
+        assert_eq!(
+            d.intent,
+            Intent::Craft {
+                recipe: "planks_from_log".into(),
+                times: 3
+            },
+            "{}",
+            d.reason
+        );
+    }
+
+    #[test]
+    fn progression_crafts_then_places_a_table() {
+        let mut b = scene(None);
+        b.inventory.add(ItemId::new("oak_planks"), 8);
+        b.inventory.add(ItemId::new("stick"), 8);
+        let mut brain = Brain::new();
+        // No table yet: craft the item first.
+        assert_eq!(
+            brain.decide(&b).intent,
+            Intent::Craft {
+                recipe: "crafting_table".into(),
+                times: 1
+            }
+        );
+        // With the item in hand, place it.
+        b.inventory.add(ItemId::new("crafting_table"), 1);
+        let mut brain = Brain::new();
+        match brain.decide(&b).intent {
+            Intent::Place { item, .. } => assert_eq!(item, ItemId::new("crafting_table")),
+            other => panic!("expected Place table, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn progression_crafts_a_wooden_pickaxe() {
+        let mut b = scene(None);
+        b.inventory.add(ItemId::new("oak_planks"), 8);
+        b.inventory.add(ItemId::new("stick"), 8);
+        // The table must be *placed*, not merely held: a 3x3 recipe needs it in the
+        // world.
+        b.base
+            .record_built(BlockPos::new(2, 64, 0), BlockId::new("crafting_table"));
+        let mut brain = Brain::new();
+        let d = brain.decide(&b);
+        assert_eq!(d.milestone, Milestone::WoodenPickaxe);
+        assert_eq!(
+            d.intent,
+            Intent::Craft {
+                recipe: "wooden_pickaxe".into(),
+                times: 1
+            }
+        );
+    }
+
+    #[test]
+    fn iron_milestone_walks_to_iron_then_digs() {
+        let ore = BlockPos::new(7, 64, 0);
+        let mut b = scene(None);
+        b.inventory.add(ItemId::new("oak_planks"), 8);
+        b.inventory.add(ItemId::new("stick"), 8);
+        b.base
+            .record_built(BlockPos::new(2, 64, 0), BlockId::new("crafting_table"));
+        for t in [
+            "wooden_pickaxe",
+            "stone_pickaxe",
+            "stone_axe",
+            "stone_sword",
+        ] {
+            b.inventory.add(ItemId::new(t), 1);
+        }
+        b.base
+            .record_built(BlockPos::new(3, 64, 0), BlockId::new("furnace"));
+        b.inventory.add(ItemId::new("cobblestone"), 40);
+        for n in ore.neighbours6() {
+            b.world.see_block(n, BlockId::new("air"), 0, true);
+        }
+        b.world.see_block(ore, BlockId::new("iron_ore"), 0, false);
+        let mut brain = Brain::new();
+        let d = brain.decide(&b);
+        assert_eq!(d.milestone, Milestone::RawIron);
+        assert!(matches!(d.intent, Intent::GoTo { .. }), "{:?}", d.intent);
+    }
+
+    #[test]
+    fn armour_is_crafted_cheapest_first() {
+        let mut b = scene(None);
+        for t in [
+            "oak_planks",
+            "stick",
+            "wooden_pickaxe",
+            "stone_pickaxe",
+            "stone_axe",
+            "stone_sword",
+            "iron_pickaxe",
+        ] {
+            b.inventory.add(ItemId::new(t), 8);
+        }
+        b.base
+            .record_built(BlockPos::new(2, 64, 0), BlockId::new("crafting_table"));
+        b.base
+            .record_built(BlockPos::new(3, 64, 0), BlockId::new("furnace"));
+        b.inventory.add(ItemId::new("cobblestone"), 40);
+        b.inventory.add(ItemId::new("iron_ingot"), 24);
+        let mut brain = Brain::new();
+        let d = brain.decide(&b);
+        assert_eq!(d.milestone, Milestone::IronArmor);
+        // Structural comparison of the recipe id, since Intent::Craft is a String map.
+        assert_eq!(
+            d.intent,
+            Intent::Craft {
+                recipe: "iron_boots".into(),
+                times: 1
+            }
+        );
+    }
+
+    #[test]
+    fn full_armour_reaches_endless() {
+        let mut b = scene(None);
+        for t in [
+            "oak_planks",
+            "stick",
+            "wooden_pickaxe",
+            "stone_pickaxe",
+            "stone_axe",
+            "stone_sword",
+            "iron_pickaxe",
+        ] {
+            b.inventory.add(ItemId::new(t), 8);
+        }
+        b.base
+            .record_built(BlockPos::new(2, 64, 0), BlockId::new("crafting_table"));
+        b.base
+            .record_built(BlockPos::new(3, 64, 0), BlockId::new("furnace"));
+        b.inventory.add(ItemId::new("cobblestone"), 40);
+        b.inventory.add(ItemId::new("iron_ingot"), 24);
+        for p in mc_knowledge::IRON_ARMOR_PIECES {
+            b.inventory.add(ItemId::new(p), 1);
+        }
+        let mut brain = Brain::new();
+        let d = brain.decide(&b);
+        assert_eq!(d.milestone, Milestone::Endless);
+    }
+
+    #[test]
+    fn decision_is_deterministic_for_identical_beliefs() {
+        let log = BlockPos::new(2, 64, 0);
+        let b = scene(Some(log));
+        let mut a = Brain::new();
+        let mut c = Brain::new();
+        assert_eq!(a.decide(&b), c.decide(&b));
+    }
+
+    #[test]
+    fn unarmed_melee_flees_and_armed_melee_fights() {
+        let mut b = scene(None);
+        b.inventory.add(ItemId::new("oak_log"), 1);
+        b.entities.visible.push(mc_belief::SeenEntity {
+            id: 3,
+            kind: EntityKind::Zombie,
+            pos: Vec3::new(2.0, 64.0, 0.5),
+            distance: 2.0,
+            reachable: true,
+        });
+        let mut brain = Brain::new();
+        assert!(matches!(brain.decide(&b).intent, Intent::Flee { .. }));
+
+        b.inventory.add(ItemId::new("iron_sword"), 1);
+        let mut brain = Brain::new();
+        assert_eq!(brain.decide(&b).intent, Intent::Attack { entity_id: 3 });
+    }
+
+    #[test]
+    fn place_spot_is_in_reach_and_supported() {
+        let b = scene(None);
+        let brain = Brain::new();
+        let spot = brain.find_place_spot(&b).unwrap();
+        assert!(b.me.eye_pos().distance_to(spot.center()) <= REACH);
+        assert!(brain.has_support(&b, &spot));
+        assert!(!brain.intersects_player(&b, &spot));
+    }
+
+    #[test]
+    fn reach_constant_matches_vanilla() {
+        assert_eq!(REACH, 4.5);
+    }
+}

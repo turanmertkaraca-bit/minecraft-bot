@@ -10,6 +10,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "mc-body"
+version = "0.1.0"
+dependencies = [
+ "mc-belief",
+ "mc-brain",
+ "mc-conformance",
+ "mc-knowledge",
+ "mc-types",
+]
+
+[[package]]
+name = "mc-brain"
+version = "0.1.0"
+dependencies = [
+ "mc-belief",
+ "mc-knowledge",
+ "mc-types",
+]
+
+[[package]]
 name = "mc-conformance"
 version = "0.1.0"
 dependencies = [
@@ -36,3 +56,16 @@ dependencies = [
 [[package]]
 name = "mc-types"
 version = "0.1.0"
+
+[[package]]
+name = "mcbot-sim"
+version = "0.1.0"
+dependencies = [
+ "mc-belief",
+ "mc-body",
+ "mc-brain",
+ "mc-conformance",
+ "mc-knowledge",
+ "mc-perception",
+ "mc-types",
+]

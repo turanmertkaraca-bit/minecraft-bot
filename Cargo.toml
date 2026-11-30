@@ -6,6 +6,9 @@ members = [
   "crates/mc-knowledge",
   "crates/mc-perception",
   "crates/mc-conformance",
+  "crates/mc-brain",
+  "crates/mc-body",
+  "apps/sim",
 ]
 
 # The Minecraft client lives in a nested workspace (apps/bot/Cargo.toml) because
@@ -28,7 +31,6 @@ mc-perception = { path = "crates/mc-perception" }
 mc-conformance = { path = "crates/mc-conformance" }
 mc-body = { path = "crates/mc-body" }
 mc-brain = { path = "crates/mc-brain" }
-mcbot-sim = { path = "apps/sim" }
 
 # Light dev profiles: this project is developed on a memory-constrained host.
 [profile.dev]

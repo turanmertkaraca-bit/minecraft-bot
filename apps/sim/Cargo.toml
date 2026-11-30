@@ -1,0 +1,14 @@
+[package]
+name = "mcbot-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mc-types.workspace = true
+mc-belief.workspace = true
+mc-knowledge.workspace = true
+mc-perception.workspace = true
+mc-conformance.workspace = true
+mc-body.workspace = true
+mc-brain.workspace = true

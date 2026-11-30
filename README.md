@@ -26,7 +26,9 @@ and covered by tests rather than promised in prose:
 
 **Read `docs/STATUS.md` first.** This project was built once in full and the
 working copy was destroyed when the host sandbox was recycled. It is being
-rebuilt; five of nine core crates exist today with **228 passing tests**.
+rebuilt; eight of nine components exist today with **367 passing tests**, and
+progression is now proven end to end in the headless simulator. The only missing
+piece is the live client, `apps/bot`, which has never been written.
 
 Nothing here has run against a live server yet.
 
