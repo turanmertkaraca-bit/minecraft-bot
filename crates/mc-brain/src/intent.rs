@@ -39,6 +39,13 @@ pub enum Intent {
     Retreat,
     /// Open a container to look inside / deposit.
     OpenContainer { pos: BlockPos },
+    /// Stop and ask a human for help.
+    ///
+    /// Emitted when the agent's own [`crate::situation`] check says it is somewhere
+    /// it cannot play — a lobby, adventure mode, the void — or when it has stalled.
+    /// The agent does not keep grinding against a world it cannot affect; it says so,
+    /// the way a person would. `reason` is a short human-readable sentence.
+    AwaitHuman { reason: String },
 }
 
 impl Intent {
@@ -63,6 +70,9 @@ impl Intent {
             Intent::Eat => rate,
             Intent::Attack { .. } => rate / 2,
             Intent::Store => rate * 3,
+            // Waiting for a human is open-ended: it is re-decided every tick, and a
+            // long estimate stops the expiry guard from interrupting it.
+            Intent::AwaitHuman { .. } => rate * 5,
         }
     }
 
@@ -83,6 +93,7 @@ impl Intent {
             Intent::Store => "store",
             Intent::Retreat => "retreat",
             Intent::OpenContainer { .. } => "open_container",
+            Intent::AwaitHuman { .. } => "await_human",
         }
     }
 

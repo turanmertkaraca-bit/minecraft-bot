@@ -6,6 +6,7 @@
 //! and assert on the **inventory**, not on internals. A milestone reached by
 //! accident cannot pass, because the assertion is "the agent holds the thing".
 
+use mc_perception::WorldView;
 use mc_types::Vec3;
 use mcbot_sim::{AgentLoop, BlockPos, Milestone, World};
 
@@ -101,11 +102,28 @@ fn the_agent_puts_iron_ore_into_its_inventory() {
     // test isolates "ore -> raw iron -> inventory". Locating a distant vein by
     // branch mining is a separate, smaller problem.
     let mut world = World::superflat(24, 8, 2);
-    for (x, z) in [(5, 5), (5, 6), (6, 5), (6, 6)] {
-        world.set(BlockPos::new(x, 5, z), "iron_ore");
+    // A band of ore through the whole stone layer, so wherever the agent descends it
+    // meets some. This test isolates "ore -> inventory", not vein-finding.
+    // Ore through the *deep* stone only, leaving plenty of ordinary stone above it
+    // to make a pickaxe from first.
+    for x in 1..23 {
+        for z in 1..23 {
+            for y in 2..4 {
+                let p = BlockPos::new(x, y, z);
+                // Half ore, half stone: enough iron to find, enough stone to make the
+                // pickaxe that mines it.
+                if (x + z + y) % 2 == 0
+                    && world
+                        .block(&p)
+                        .map(|b| b.path() == "stone")
+                        .unwrap_or(false)
+                {
+                    world.set(p, "iron_ore");
+                }
+            }
+        }
     }
     let mut sim = AgentLoop::new(world, Vec3::new(5.5, 8.0, 5.5), 3);
-    // Long enough to reach the ore band and dig through it.
     sim.run(4000);
     let iron = sim.inventory_count("raw_iron")
         + sim.inventory_count("iron_ingot")

@@ -69,8 +69,17 @@ pub struct AgentLoop {
     /// Stalls and refusals: evidence of a stuck agent, which is a *bug to fix*, not
     /// a rule breach. Kept separate so "zero violations" stays a meaningful claim.
     pub stall_notes: Vec<String>,
+    /// Adapter-supplied notes (e.g. `can_dig`, `time_of_day`). On a live server these
+    /// come from the client; in the simulator tests set them directly.
+    pub notes: std::collections::BTreeMap<String, String>,
     /// The ground level the agent started on.
     pub surface_y: i32,
+    /// Highest milestone seen, and last inventory signature, for progress tracking.
+    last_milestone_seen: mc_brain::Milestone,
+    last_inv_sig: u64,
+    /// Total blocks broken this run, and the value at the last progress note.
+    pub blocks_broken: u64,
+    last_blocks_broken: u64,
     /// The depth at which iron was first found, so the brain can sweep that level
     /// instead of sinking past it.
     pub ore_level: Option<i32>,
@@ -121,7 +130,12 @@ impl AgentLoop {
             trace_cap: 2000,
             violations: Vec::new(),
             stall_notes: Vec::new(),
+            notes: std::collections::BTreeMap::new(),
             surface_y: spawn.y.floor() as i32,
+            last_milestone_seen: mc_brain::Milestone::GetWood,
+            last_inv_sig: 0,
+            blocks_broken: 0,
+            last_blocks_broken: 0,
             ore_level: None,
             stone_level: None,
             pending_dig: None,
@@ -165,6 +179,9 @@ impl AgentLoop {
         b.base = self.base.clone();
         b.entities = self.entities_memory.clone();
         b.goals = vec![self.last_milestone().name().to_string()];
+        for (k, v) in &self.notes {
+            b.notes.insert(k.clone(), v.clone());
+        }
         if self.player.in_lava(&self.world) {
             b.notes.insert("in_water".into(), "true".into());
         }
@@ -203,6 +220,57 @@ impl AgentLoop {
     pub fn step(&mut self) -> TickRecord {
         // 1. Sync self-state.
         let mut belief = self.belief();
+
+        // Record genuine progress so the situation watcher's stall clock means
+        // something. Cheap signals: a new milestone, or any change in the inventory.
+        let milestone_now = mc_brain::current_milestone(&mc_brain::Holdings::read(&belief));
+        // A *hash* of the inventory, not a sum: +1 plank and -1 log must not cancel.
+        // And blocks broken counts on its own, because mining is progress even while
+        // the drops are still being carried.
+        let mut inv_sig: u64 = 0xcbf2_9ce4_8422_2325;
+        for (name, n) in self.inventory.summary() {
+            for b in name.bytes().chain(n.to_le_bytes()) {
+                inv_sig = (inv_sig ^ b as u64).wrapping_mul(0x100_0000_01b3);
+            }
+        }
+        if milestone_now > self.last_milestone_seen
+            || inv_sig != self.last_inv_sig
+            || self.blocks_broken != self.last_blocks_broken
+        {
+            self.brain.note_progress(self.tick);
+            self.last_milestone_seen = milestone_now;
+            self.last_inv_sig = inv_sig;
+            self.last_blocks_broken = self.blocks_broken;
+        }
+
+        // A dig in flight must not have its target forgotten underneath it. Memory is
+        // capped for the unbounded run, and eviction mid-dig turns a legal action into
+        // an "unobserved" violation on re-validation.
+        if let Some(target) = self.pending_dig {
+            if let Some(id) = self.world.block(&target) {
+                self.perceiver
+                    .belief_perception
+                    .see_block(target, id, self.tick, false);
+            }
+            // ...and the face the agent is mining *through*. C1 needs at least one
+            // known-open neighbour; evicting them mid-dig fails a dig that was legal
+            // when it began.
+            for n in target.neighbours6() {
+                if self
+                    .world
+                    .block(&n)
+                    .map(|id| mc_perception::los::is_air_like(&id))
+                    .unwrap_or(false)
+                {
+                    self.perceiver.belief_perception.see_block(
+                        n,
+                        mc_types::BlockId::new("air"),
+                        self.tick,
+                        true,
+                    );
+                }
+            }
+        }
 
         // 2. Perceive (immutable borrow of the world).
         let world = &self.world as &dyn WorldView;
@@ -311,6 +379,12 @@ impl AgentLoop {
             self.brain.on_intent_done();
         } else if status.failed {
             self.brain.on_intent_failed();
+            if std::env::var("MCBOT_DEBUG_VIOLATIONS").is_ok() {
+                eprintln!(
+                    "VIOLATION tick={} milestone={:?} intent={:?} reason={} note={}",
+                    self.tick, decision.milestone, decision.intent, decision.reason, status.note
+                );
+            }
             self.violations.push(status.note.clone());
             self.log.record_violation_str(status.note.clone());
         }
@@ -372,6 +446,9 @@ impl AgentLoop {
         }
 
         // Credit drops to the inventory.
+        if !broke.is_empty() {
+            self.blocks_broken += 1;
+        }
         for (_, item) in &broke {
             self.inventory.add(item.clone(), 1);
             if item.path() == "raw_iron" && self.ore_level.is_none() {

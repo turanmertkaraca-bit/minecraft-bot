@@ -344,6 +344,14 @@ impl Body {
             Intent::Attack { entity_id } => Exec::Attack {
                 entity_id: *entity_id,
             },
+            // Waiting for a human: hold still and report why. The intent is re-issued
+            // every tick by the brain, so a short timer here simply keeps the body
+            // quiet without ending the wait.
+            Intent::AwaitHuman { reason } => Exec::Timed {
+                kind: TimedKind::Craft,
+                left: 20,
+                note: format!("awaiting human: {reason}"),
+            },
             Intent::Store | Intent::OpenContainer { .. } => Exec::Timed {
                 kind: TimedKind::Craft,
                 left: 20,

@@ -13,14 +13,29 @@
 //! can be proven offline.
 
 use mc_knowledge::Version;
+use mc_perception::WorldView;
 use mc_types::Vec3;
 use mcbot_sim::{AgentLoop, BlockPos, World};
 
-/// A flat world with an iron vein right under the spawn column.
+/// A flat world with an ore band through the deep stone, so wherever the agent
+/// descends it meets iron. Isolates the version difference, not vein-finding.
 fn iron_below_spawn() -> World {
+    use mc_perception::WorldView;
     let mut world = World::superflat(24, 8, 2);
-    for (x, z) in [(5, 5), (5, 6), (6, 5), (6, 6)] {
-        world.set(BlockPos::new(x, 5, z), "iron_ore");
+    for x in 1..23 {
+        for z in 1..23 {
+            for y in 2..4 {
+                let p = BlockPos::new(x, y, z);
+                if (x + z + y) % 2 == 0
+                    && world
+                        .block(&p)
+                        .map(|b| b.path() == "stone")
+                        .unwrap_or(false)
+                {
+                    world.set(p, "iron_ore");
+                }
+            }
+        }
     }
     world
 }

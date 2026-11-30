@@ -29,6 +29,7 @@
 pub mod intent;
 pub mod progression;
 pub mod reflex;
+pub mod situation;
 
 use mc_belief::{Belief, BlockPos};
 use mc_knowledge::Planner;
@@ -37,6 +38,7 @@ use mc_types::{BlockId, ItemId};
 pub use intent::Intent;
 pub use progression::{current_milestone, Holdings, Milestone, LOGS};
 pub use reflex::Reflex;
+pub use situation::{Situation, SituationRules, SituationWatch};
 
 use crate::reflex::evaluate as evaluate_reflex;
 
@@ -94,6 +96,8 @@ pub struct Brain {
     /// "descend" is never the right move for iron — coverage is. This is a latch:
     /// losing it mid-band is what made the agent sink to the world floor.
     reached_band: bool,
+    /// Watches for "I am somewhere I cannot play" (lobby, adventure, void, stall).
+    pub situation: SituationWatch,
 }
 
 impl Default for Brain {
@@ -110,6 +114,7 @@ impl Brain {
             refusals: 0,
             version: mc_knowledge::Version::Latest,
             reached_band: false,
+            situation: SituationWatch::default(),
             last_failed: None,
         }
     }
@@ -126,6 +131,11 @@ impl Brain {
 
     pub fn current_intent(&self) -> Option<&Intent> {
         self.in_flight.as_ref().map(|f| &f.intent)
+    }
+
+    /// Record that something was achieved, resetting the stall clock.
+    pub fn note_progress(&mut self, tick: u64) {
+        self.situation.note_progress(tick);
     }
 
     /// The body finished the current intent.
@@ -167,6 +177,20 @@ impl Brain {
         } else {
             None
         };
+
+        // 0. Am I even able to play here? A lobby, adventure mode, the void, or a
+        //    long stall all pre-empt everything: grinding against a world the agent
+        //    cannot affect is useless and conspicuous. Ask instead.
+        let situation = self.situation.evaluate(b);
+        if situation.needs_help() {
+            let reason = situation.request().unwrap_or("I need help").to_string();
+            self.in_flight = None;
+            return Decision::new(
+                Intent::AwaitHuman { reason },
+                format!("situation: {situation}"),
+                milestone,
+            );
+        }
 
         // 1. Reflexes pre-empt everything.
         if let Some(r) = evaluate_reflex(b) {
@@ -384,26 +408,15 @@ impl Brain {
                         return Some(d);
                     }
                 }
-                if let Some(d) = self.approach_or_dig(b, &["stone"], "mine stone", m) {
-                    return Some(d);
-                }
-                // Dig down only until we reach the mine level, then stop and work
-                // the stone we can see. Digging past the band is what previously
-                // left the agent at y=2 with nothing to mine.
-                if !self.at_mine_level(b) {
-                    if let Some(d) = self.dig_the_floor(b, "mine stone underfoot", m) {
+                // Everything below goes through `gather_stone`, which knows how to
+                // stop descending once it is in the band and how to find rock that
+                // is actually in reach.
+                if self.needs_supplies(b) {
+                    if let Some(d) = self.restock(b, m) {
                         return Some(d);
                     }
-                } else if let Some(d) =
-                    self.scan_exposed(b, &["stone", "cobblestone"], "mine stone nearby", m)
-                {
-                    return Some(d);
                 }
-                // No stone in sight. A player who needs cobble digs straight down:
-                // the agent can see the topmost solid block under its feet, and
-                // breaking it exposes the one below (dig reveals are the second
-                // legitimate source of terrain knowledge).
-                if let Some(d) = self.dig_down(b, "dig down to stone", m) {
+                if let Some(d) = self.gather_stone(b, 3, "mine stone", m) {
                     return Some(d);
                 }
                 Some(Decision::new(
@@ -782,6 +795,23 @@ impl Brain {
         if let Some(d) = self.scan_exposed(b, &["stone"], verb, m) {
             return Some(d);
         }
+        // Anything rock-like at the band will do, not just the block literally named
+        // "stone": a vein-heavy layer is mostly ore, and refusing to touch it strands
+        // the agent one cobble short of its pickaxe.
+        if let Some(d) = self.scan_exposed(
+            b,
+            &[
+                "stone",
+                "iron_ore",
+                "deepslate_iron_ore",
+                "coal_ore",
+                "deepslate",
+            ],
+            verb,
+            m,
+        ) {
+            return Some(d);
+        }
         // 2. At the mine level: open a face beside us instead of going deeper.
         if self.at_mine_level(b) {
             if let Some(d) = self.branch_mine(b, m) {
@@ -1088,6 +1118,12 @@ impl Brain {
             let Some(id) = b.block_at(&front) else {
                 continue;
             };
+            // C2: never propose a dig at a cell the agent has not observed. The block
+            // *below* the front face is frequently unknown, and digging it blind is
+            // exactly the x-ray-shaped behaviour the conformance gate refuses.
+            if !b.world.is_known(&front.below()) {
+                continue;
+            }
             if b.world.is_open(&front) {
                 // The front cell is already clear. Step down into it if there is a
                 // floor worth breaking beneath, otherwise keep walking.
@@ -1714,6 +1750,64 @@ mod tests {
         assert!(b.me.eye_pos().distance_to(spot.center()) <= REACH);
         assert!(brain.has_support(&b, &spot));
         assert!(!brain.intersects_player(&b, &spot));
+    }
+
+    #[test]
+    fn a_lobby_makes_the_agent_ask_for_help() {
+        // A plinth of map-maker blocks and nothing natural: the brain must stop and
+        // say so, not dig at quartz forever.
+        let mut b = Belief::new(20);
+        b.me.pos = Vec3::new(0.5, 64.0, 0.5);
+        b.me.feet = BlockPos::new(0, 64, 0);
+        // A quartz plinth and glass walls — nothing natural at all.
+        for x in -4..=4 {
+            for z in -4..=4 {
+                b.world.see_block(
+                    BlockPos::new(x, 63, z),
+                    BlockId::new("smooth_quartz"),
+                    0,
+                    false,
+                );
+                b.world.see_block(
+                    BlockPos::new(x, 64, z + 2),
+                    BlockId::new("white_stained_glass"),
+                    0,
+                    true,
+                );
+            }
+        }
+        let mut brain = Brain::new();
+        let d = brain.decide(&b);
+        match &d.intent {
+            Intent::AwaitHuman { reason } => {
+                assert!(reason.contains("lobby"), "{reason}");
+            }
+            other => panic!("expected AwaitHuman in a lobby, got {other:?}"),
+        }
+        assert!(d.reason.starts_with("situation:"));
+    }
+
+    #[test]
+    fn an_adventure_mode_server_makes_the_agent_ask_for_help() {
+        let mut b = scene(Some(BlockPos::new(2, 64, 0)));
+        b.notes.insert("can_dig".into(), "false".into());
+        let mut brain = Brain::new();
+        let d = brain.decide(&b);
+        assert!(
+            matches!(d.intent, Intent::AwaitHuman { .. }),
+            "{:?}",
+            d.intent
+        );
+    }
+
+    #[test]
+    fn normal_survival_still_plays() {
+        // The counterpart: the situation check must not fire on ordinary play.
+        let b = scene(Some(BlockPos::new(2, 64, 0)));
+        let mut brain = Brain::new();
+        let d = brain.decide(&b);
+        assert!(matches!(d.intent, Intent::Dig { .. }), "{}", d.reason);
+        assert!(!d.reason.starts_with("situation:"));
     }
 
     #[test]
