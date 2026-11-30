@@ -159,11 +159,17 @@ pub mod blocks {
     }
 
     pub fn sand() -> BlockProps {
-        BlockProps { gravity: true, ..dirt_like("sand", "sand") }
+        BlockProps {
+            gravity: true,
+            ..dirt_like("sand", "sand")
+        }
     }
 
     pub fn gravel() -> BlockProps {
-        BlockProps { gravity: true, ..dirt_like("gravel", "gravel") }
+        BlockProps {
+            gravity: true,
+            ..dirt_like("gravel", "gravel")
+        }
     }
 
     pub fn oak_log() -> BlockProps {
@@ -340,7 +346,10 @@ pub fn block_props(id: &BlockId) -> BlockProps {
         "sand" => blocks::sand(),
         "gravel" => blocks::gravel(),
         "oak_log" | "birch_log" | "spruce_log" | "jungle_log" | "acacia_log" | "dark_oak_log"
-        | "mangrove_log" | "cherry_log" => BlockProps { id: id.clone(), ..blocks::oak_log() },
+        | "mangrove_log" | "cherry_log" => BlockProps {
+            id: id.clone(),
+            ..blocks::oak_log()
+        },
         "oak_planks" => blocks::oak_planks(),
         "iron_ore" => blocks::iron_ore(),
         "deepslate_iron_ore" => blocks::deepslate_iron_ore(),
@@ -361,10 +370,34 @@ pub fn block_props(id: &BlockId) -> BlockProps {
 /// Look up the mining properties of a held item, if it is a tool.
 pub fn tool_props(item: &ItemId) -> Option<ToolProps> {
     let p = item.path();
-    let pick = |tier, speed| Some(ToolProps { kind: ToolKind::Pickaxe, tier, speed });
-    let axe = |tier, speed| Some(ToolProps { kind: ToolKind::Axe, tier, speed });
-    let shovel = |tier, speed| Some(ToolProps { kind: ToolKind::Shovel, tier, speed });
-    let sword = |tier| Some(ToolProps { kind: ToolKind::Sword, tier, speed: 1.5 });
+    let pick = |tier, speed| {
+        Some(ToolProps {
+            kind: ToolKind::Pickaxe,
+            tier,
+            speed,
+        })
+    };
+    let axe = |tier, speed| {
+        Some(ToolProps {
+            kind: ToolKind::Axe,
+            tier,
+            speed,
+        })
+    };
+    let shovel = |tier, speed| {
+        Some(ToolProps {
+            kind: ToolKind::Shovel,
+            tier,
+            speed,
+        })
+    };
+    let sword = |tier| {
+        Some(ToolProps {
+            kind: ToolKind::Sword,
+            tier,
+            speed: 1.5,
+        })
+    };
 
     match p {
         "wooden_pickaxe" => pick(Tier::Wood, 2.0),
@@ -423,7 +456,10 @@ mod tests {
     #[test]
     fn tool_lookup_by_item_id() {
         assert_eq!(tool_props(&ItemId::new("iron_pickaxe")).unwrap().speed, 6.0);
-        assert_eq!(tool_props(&ItemId::new("wooden_axe")).unwrap().kind, ToolKind::Axe);
+        assert_eq!(
+            tool_props(&ItemId::new("wooden_axe")).unwrap().kind,
+            ToolKind::Axe
+        );
         assert!(tool_props(&ItemId::new("dirt")).is_none());
     }
 

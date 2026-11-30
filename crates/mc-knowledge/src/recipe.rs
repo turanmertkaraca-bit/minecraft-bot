@@ -125,7 +125,13 @@ impl Recipe {
         }
     }
 
-    fn shapeless(id: &'static str, out: ItemRef, n: u32, inputs: Vec<Ingredient>, table: bool) -> Self {
+    fn shapeless(
+        id: &'static str,
+        out: ItemRef,
+        n: u32,
+        inputs: Vec<Ingredient>,
+        table: bool,
+    ) -> Self {
         Recipe {
             id,
             output: Stack::new(out, n),
@@ -176,8 +182,14 @@ impl Recipe {
 }
 
 const LOGS: &[ItemRef] = &[
-    "oak_log", "birch_log", "spruce_log", "jungle_log", "acacia_log", "dark_oak_log",
-    "mangrove_log", "cherry_log",
+    "oak_log",
+    "birch_log",
+    "spruce_log",
+    "jungle_log",
+    "acacia_log",
+    "dark_oak_log",
+    "mangrove_log",
+    "cherry_log",
 ];
 
 /// The agent's recipe book for the iron progression.
@@ -186,8 +198,21 @@ pub fn recipe_book() -> Vec<Recipe> {
 
     vec![
         // ---------------- wood chain ----------------
-        Recipe::shapeless("planks_from_log", "oak_planks", 4, vec![AnyOf(LOGS.to_vec(), 1)], false),
-        Recipe::shaped("stick_from_planks", "stick", 4, ["P ", "P ", "  "], &[('P', "oak_planks")], false),
+        Recipe::shapeless(
+            "planks_from_log",
+            "oak_planks",
+            4,
+            vec![AnyOf(LOGS.to_vec(), 1)],
+            false,
+        ),
+        Recipe::shaped(
+            "stick_from_planks",
+            "stick",
+            4,
+            ["P ", "P ", "  "],
+            &[('P', "oak_planks")],
+            false,
+        ),
         Recipe::shaped(
             "crafting_table",
             "crafting_table",
@@ -270,7 +295,14 @@ pub fn recipe_book() -> Vec<Recipe> {
             &[('C', "cobblestone")],
             true,
         ),
-        Recipe::shaped("torch", "torch", 4, ["C  ", "S  ", "   "], &[('C', "coal"), ('S', "stick")], false),
+        Recipe::shaped(
+            "torch",
+            "torch",
+            4,
+            ["C  ", "S  ", "   "],
+            &[('C', "coal"), ('S', "stick")],
+            false,
+        ),
         Recipe::shaped(
             "chest",
             "chest",
@@ -314,7 +346,14 @@ pub fn recipe_book() -> Vec<Recipe> {
             true,
         ),
         // ---------------- armour: the goal ----------------
-        Recipe::shaped("iron_helmet", "iron_helmet", 1, ["III", "I I", "   "], &[('I', "iron_ingot")], true),
+        Recipe::shaped(
+            "iron_helmet",
+            "iron_helmet",
+            1,
+            ["III", "I I", "   "],
+            &[('I', "iron_ingot")],
+            true,
+        ),
         Recipe::shaped(
             "iron_chestplate",
             "iron_chestplate",
@@ -331,7 +370,14 @@ pub fn recipe_book() -> Vec<Recipe> {
             &[('I', "iron_ingot")],
             true,
         ),
-        Recipe::shaped("iron_boots", "iron_boots", 1, ["I I", "I I", "   "], &[('I', "iron_ingot")], true),
+        Recipe::shaped(
+            "iron_boots",
+            "iron_boots",
+            1,
+            ["I I", "I I", "   "],
+            &[('I', "iron_ingot")],
+            true,
+        ),
     ]
 }
 
@@ -339,8 +385,12 @@ pub fn recipe_book() -> Vec<Recipe> {
 pub const IRON_ARMOR_INGOTS: u32 = 24;
 
 /// The four armour pieces in crafting order (cheapest first).
-pub const IRON_ARMOR_PIECES: [&str; 4] =
-    ["iron_boots", "iron_helmet", "iron_leggings", "iron_chestplate"];
+pub const IRON_ARMOR_PIECES: [&str; 4] = [
+    "iron_boots",
+    "iron_helmet",
+    "iron_leggings",
+    "iron_chestplate",
+];
 
 /// A simple item to count map, ignoring slots.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -577,7 +627,10 @@ impl Expand<'_> {
         let Some(recipe) = self.planner.recipe_for_output(item) else {
             // Leaf material: must come from the world.
             *self.plan.gather_totals.entry(item.to_string()).or_insert(0) += need;
-            self.plan.steps.push(CraftStep::Gather { item: item.to_string(), count: need });
+            self.plan.steps.push(CraftStep::Gather {
+                item: item.to_string(),
+                count: need,
+            });
             return Some(());
         };
 
@@ -613,16 +666,26 @@ impl Expand<'_> {
         }
 
         if recipe.needs_table {
-            self.plan.steps.push(CraftStep::PlaceStation { block: "crafting_table".into() });
+            self.plan.steps.push(CraftStep::PlaceStation {
+                block: "crafting_table".into(),
+            });
         } else if recipe.needs_furnace {
-            self.plan.steps.push(CraftStep::PlaceStation { block: "furnace".into() });
+            self.plan.steps.push(CraftStep::PlaceStation {
+                block: "furnace".into(),
+            });
         }
 
         if recipe.needs_furnace {
-            self.plan.steps.push(CraftStep::Smelt { recipe: recipe.id, times });
+            self.plan.steps.push(CraftStep::Smelt {
+                recipe: recipe.id,
+                times,
+            });
             self.require("oak_planks", recipe.fuel_units * times, depth + 1, false)?;
         } else {
-            self.plan.steps.push(CraftStep::Craft { recipe: recipe.id, times });
+            self.plan.steps.push(CraftStep::Craft {
+                recipe: recipe.id,
+                times,
+            });
         }
 
         self.inv.add(recipe.output.item, times * per_craft);
@@ -641,18 +704,31 @@ pub struct SlottedInventory {
 
 impl SlottedInventory {
     pub fn count(&self, item: &ItemId) -> u32 {
-        self.slots.values().filter(|(i, _)| i == item).map(|(_, c)| *c).sum()
+        self.slots
+            .values()
+            .filter(|(i, _)| i == item)
+            .map(|(_, c)| *c)
+            .sum()
     }
 
     pub fn slot_of(&self, item: &ItemId) -> Option<Slot> {
-        self.slots.iter().find(|(_, (i, _))| i == item).map(|(s, _)| *s)
+        self.slots
+            .iter()
+            .find(|(_, (i, _))| i == item)
+            .map(|(s, _)| *s)
     }
 
     pub fn first_slot_with_room(&self, item: &ItemId, max_stack: u32) -> Option<Slot> {
-        if let Some((s, _)) = self.slots.iter().find(|(_, (i, c))| i == item && *c < max_stack) {
+        if let Some((s, _)) = self
+            .slots
+            .iter()
+            .find(|(_, (i, c))| i == item && *c < max_stack)
+        {
             return Some(*s);
         }
-        (0..36).find(|s| !self.slots.contains_key(&(*s as Slot))).map(|s| s as Slot)
+        (0..36)
+            .find(|s| !self.slots.contains_key(&(*s as Slot)))
+            .map(|s| s as Slot)
     }
 }
 
@@ -676,9 +752,20 @@ mod tests {
     fn progression_recipes_exist() {
         let p = planner();
         for item in [
-            "oak_planks", "stick", "crafting_table", "wooden_pickaxe", "stone_pickaxe", "furnace",
-            "torch", "chest", "iron_ingot", "iron_pickaxe", "iron_helmet", "iron_chestplate",
-            "iron_leggings", "iron_boots",
+            "oak_planks",
+            "stick",
+            "crafting_table",
+            "wooden_pickaxe",
+            "stone_pickaxe",
+            "furnace",
+            "torch",
+            "chest",
+            "iron_ingot",
+            "iron_pickaxe",
+            "iron_helmet",
+            "iron_chestplate",
+            "iron_leggings",
+            "iron_boots",
         ] {
             assert!(p.is_craftable(item), "missing recipe for {item}");
         }
@@ -710,7 +797,10 @@ mod tests {
         assert!(!plan.is_empty());
         let g = &plan.gather_totals;
         assert!(g.keys().any(|k| k.ends_with("_log")), "no logs: {g:?}");
-        assert!(g.get("cobblestone").copied().unwrap_or(0) >= 3, "no cobble: {g:?}");
+        assert!(
+            g.get("cobblestone").copied().unwrap_or(0) >= 3,
+            "no cobble: {g:?}"
+        );
     }
 
     #[test]
@@ -734,17 +824,22 @@ mod tests {
     #[test]
     fn armour_ingot_costs_are_vanilla() {
         let p = planner();
-        let costs: Vec<u32> = ["iron_helmet", "iron_chestplate", "iron_leggings", "iron_boots"]
-            .iter()
-            .map(|n| {
-                p.recipe_for_output(n)
-                    .unwrap()
-                    .inputs
-                    .iter()
-                    .map(|i| i.count())
-                    .sum()
-            })
-            .collect();
+        let costs: Vec<u32> = [
+            "iron_helmet",
+            "iron_chestplate",
+            "iron_leggings",
+            "iron_boots",
+        ]
+        .iter()
+        .map(|n| {
+            p.recipe_for_output(n)
+                .unwrap()
+                .inputs
+                .iter()
+                .map(|i| i.count())
+                .sum()
+        })
+        .collect();
         assert_eq!(costs, vec![5, 8, 7, 4]);
         assert_eq!(costs.iter().sum::<u32>(), IRON_ARMOR_INGOTS);
     }
@@ -752,8 +847,15 @@ mod tests {
     #[test]
     fn armour_only_needs_raw_iron_and_fuel_wood() {
         let req = planner().iron_armor_requirements();
-        assert_eq!(req.get("raw_iron").copied().unwrap_or(0), IRON_ARMOR_INGOTS, "{req:?}");
-        assert!(req.keys().any(|k| k.ends_with("_log")), "fuel wood missing: {req:?}");
+        assert_eq!(
+            req.get("raw_iron").copied().unwrap_or(0),
+            IRON_ARMOR_INGOTS,
+            "{req:?}"
+        );
+        assert!(
+            req.keys().any(|k| k.ends_with("_log")),
+            "fuel wood missing: {req:?}"
+        );
     }
 
     #[test]
@@ -761,7 +863,10 @@ mod tests {
         let req = planner().progression_requirements();
         assert!(req.get("cobblestone").copied().unwrap_or(0) >= 3, "{req:?}");
         assert!(req.keys().any(|k| k.ends_with("_log")), "{req:?}");
-        assert!(req.get("raw_iron").copied().unwrap_or(0) >= IRON_ARMOR_INGOTS, "{req:?}");
+        assert!(
+            req.get("raw_iron").copied().unwrap_or(0) >= IRON_ARMOR_INGOTS,
+            "{req:?}"
+        );
     }
 
     #[test]
@@ -772,7 +877,9 @@ mod tests {
         assert!(plan
             .craft_steps()
             .any(|s| matches!(s, CraftStep::PlaceStation { block } if block == "furnace")));
-        assert!(plan.craft_steps().any(|s| matches!(s, CraftStep::Smelt { .. })));
+        assert!(plan
+            .craft_steps()
+            .any(|s| matches!(s, CraftStep::Smelt { .. })));
         assert_eq!(inv.get("iron_ingot"), 3, "{inv:?}");
     }
 
@@ -790,7 +897,10 @@ mod tests {
         assert_eq!(helm.grid[2], [None, None, None]);
 
         let chest = p.recipe("iron_chestplate").unwrap();
-        assert_eq!(chest.grid[0], [Some("iron_ingot"), None, Some("iron_ingot")]);
+        assert_eq!(
+            chest.grid[0],
+            [Some("iron_ingot"), None, Some("iron_ingot")]
+        );
         assert_eq!(chest.grid[1], [Some("iron_ingot"); 3]);
         assert_eq!(chest.grid[2], [Some("iron_ingot"); 3]);
     }
@@ -827,7 +937,10 @@ mod tests {
     #[test]
     fn planning_is_deterministic() {
         let p = planner();
-        assert_eq!(p.iron_armor_plan_from_scratch(), p.iron_armor_plan_from_scratch());
+        assert_eq!(
+            p.iron_armor_plan_from_scratch(),
+            p.iron_armor_plan_from_scratch()
+        );
     }
 
     #[test]

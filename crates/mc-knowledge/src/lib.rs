@@ -8,10 +8,14 @@
 pub mod breaktime;
 pub mod recipe;
 pub mod registry;
+pub mod version;
 
-pub use breaktime::{break_ticks, break_time, can_harvest, destroy_speed, BreakTime, MiningConditions};
+pub use breaktime::{
+    break_ticks, break_time, can_harvest, destroy_speed, BreakTime, MiningConditions,
+};
 pub use recipe::{
     CraftPlan, CraftStep, Ingredient, Inventory, Planner, Recipe, Stack, IRON_ARMOR_INGOTS,
     IRON_ARMOR_PIECES,
 };
 pub use registry::{block_props, tool_props, BlockProps, Tier, ToolKind, ToolProps};
+pub use version::{block_name_for, drops_for, item_name_for, Version};

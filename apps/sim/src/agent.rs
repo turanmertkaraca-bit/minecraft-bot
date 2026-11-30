@@ -22,7 +22,7 @@ use mc_belief::{Belief, BlockPos, SelfState};
 use mc_body::{Activity, Body, HumanProfile, MotorOutput, Rng};
 use mc_brain::{Brain, Intent, Milestone};
 use mc_conformance::{analyse, ActionLog, Conformance, TellReport};
-use mc_knowledge::block_props;
+
 use mc_perception::{Perceiver, ViewCone, WorldView};
 use mc_types::{ItemId, MouseLattice, MouseSensitivity, Vec3};
 
@@ -89,6 +89,10 @@ pub struct AgentLoop {
     pub cached_path: Vec<Vec3>,
     /// Recipe planner, for executing crafts and smelts.
     planner: mc_knowledge::Planner,
+    /// The server's Minecraft release. Drops, attack cooldown and the ore band all
+    /// differ across it, so it is carried rather than assumed (see
+    /// `mc_knowledge::version`).
+    pub version: mc_knowledge::Version,
     /// Best distance achieved toward the current GoTo target, and the tick it was
     /// last improved. A `GoTo` that stops getting closer is abandoned, so the agent
     /// cannot oscillate against an obstacle forever (FINDINGS #4, other layer).
@@ -125,8 +129,16 @@ impl AgentLoop {
             path_for: None,
             cached_path: Vec::new(),
             planner: mc_knowledge::Planner::default(),
+            version: mc_knowledge::Version::Latest,
             approach_best: None,
         }
+    }
+
+    /// Play as a specific Minecraft release.
+    pub fn with_version(mut self, version: mc_knowledge::Version) -> Self {
+        self.version = version;
+        self.brain = self.brain.clone().with_version(version);
+        self
     }
 
     pub fn with_profile(mut self, profile: HumanProfile) -> Self {
@@ -331,8 +343,11 @@ impl AgentLoop {
             if let Some(target) = self.pending_dig.take() {
                 if let Some(id) = self.world.block(&target) {
                     if !mc_perception::los::is_air_like(&id) {
-                        for item in block_props(&id).drops {
-                            broke.push((target, item));
+                        // Version-aware: iron ore drops the ore block before 1.17
+                        // and raw iron from 1.17 on. Reading `BlockProps::drops`
+                        // directly would get this wrong on an old server.
+                        for name in mc_knowledge::drops_for(self.version, id.path()) {
+                            broke.push((target, ItemId::new(name)));
                         }
                         // Remove after capturing drops, never before.
                         self.world.remove(&target);
@@ -564,9 +579,20 @@ impl AgentLoop {
 
         // Explore/frontier targets come back at eye level; walk to the same level
         // the agent's feet are on, or every step looks like a climb. Stay in bounds.
-        let target = self
-            .world
-            .clamp(&BlockPos::new(target.x, b.me.feet.y, target.z));
+        // GoTo keeps its own y (it may be a climb step); everything else walks at
+        // the feet's level so frontier/explore targets do not look like climbs.
+        let target = match intent {
+            Intent::GoTo { target: t } => self.world.clamp(t),
+            _ => self
+                .world
+                .clamp(&BlockPos::new(target.x, b.me.feet.y, target.z)),
+        };
+
+        // A target above or below the feet is a single vertical hop, not a horizontal
+        // path. Emit it directly so the body aims at it and the sim jumps.
+        if target.y != b.me.feet.y && target.manhattan(&b.me.feet) <= 2 {
+            return vec![target.center()];
+        }
 
         let mut path = Vec::new();
         let mut cur = b.me.feet;

@@ -87,6 +87,13 @@ pub struct Brain {
     /// Consecutive refusals of the *same* intent; after a few, force a change.
     refusals: u32,
     last_failed: Option<Intent>,
+    /// The server's Minecraft release, so mining depth matches its ore generation.
+    /// Defaults to `Latest`.
+    pub version: mc_knowledge::Version,
+    /// Once the agent has stood in stone, it is in the ore band. From then on
+    /// "descend" is never the right move for iron — coverage is. This is a latch:
+    /// losing it mid-band is what made the agent sink to the world floor.
+    reached_band: bool,
 }
 
 impl Default for Brain {
@@ -101,8 +108,16 @@ impl Brain {
             planner: Planner::default(),
             in_flight: None,
             refusals: 0,
+            version: mc_knowledge::Version::Latest,
+            reached_band: false,
             last_failed: None,
         }
+    }
+
+    /// Play as a specific release.
+    pub fn with_version(mut self, version: mc_knowledge::Version) -> Self {
+        self.version = version;
+        self
     }
 
     pub fn planner(&self) -> &Planner {
@@ -136,6 +151,16 @@ impl Brain {
     /// Decide what to do this tick.
     pub fn decide(&mut self, b: &Belief) -> Decision {
         let milestone = current_milestone(&Holdings::read(b));
+        // Latch "we are in the ore band" the first time we stand on stone.
+        if !self.reached_band
+            && (-2..=0).any(|dy| {
+                b.block_at(&b.me.feet.offset(0, dy, 0))
+                    .map(|id| matches!(id.path(), "stone" | "iron_ore" | "coal_ore" | "deepslate"))
+                    .unwrap_or(false)
+            })
+        {
+            self.reached_band = true;
+        }
         // After repeated failures, never re-issue the exact intent that failed.
         let banned = if self.refusals >= 3 {
             self.last_failed.clone()
@@ -323,6 +348,7 @@ impl Brain {
                 }
                 // Not enough planks: get more wood.
                 self.approach_or_dig(b, LOGS, "more wood for a table", m)
+                    .or_else(|| self.climb_toward_surface(b, m))
                     .or_else(|| Some(Decision::new(Intent::Explore, "need wood — explore", m)))
             }
 
@@ -351,12 +377,26 @@ impl Brain {
             }
 
             Milestone::GetStone => {
+                // Bank wood before going underground: the iron tier needs sticks,
+                // and climbing back up is far more expensive than cutting more wood.
+                if self.needs_supplies(b) {
+                    if let Some(d) = self.restock(b, m) {
+                        return Some(d);
+                    }
+                }
                 if let Some(d) = self.approach_or_dig(b, &["stone"], "mine stone", m) {
                     return Some(d);
                 }
-                // The floor right under our feet is the next stone in a shallow
-                // world. Break it directly rather than relying on a frontier scan.
-                if let Some(d) = self.dig_the_floor(b, "mine stone underfoot", m) {
+                // Dig down only until we reach the mine level, then stop and work
+                // the stone we can see. Digging past the band is what previously
+                // left the agent at y=2 with nothing to mine.
+                if !self.at_mine_level(b) {
+                    if let Some(d) = self.dig_the_floor(b, "mine stone underfoot", m) {
+                        return Some(d);
+                    }
+                } else if let Some(d) =
+                    self.scan_exposed(b, &["stone", "cobblestone"], "mine stone nearby", m)
+                {
                     return Some(d);
                 }
                 // No stone in sight. A player who needs cobble digs straight down:
@@ -396,7 +436,7 @@ impl Brain {
                 // looked like progress.
                 let need = self.recipe_cobble_need(want);
                 if h.cobblestone < need {
-                    return self.or_gather(b, want, "stone tools", m);
+                    return self.gather_stone(b, need, "stone tools", m);
                 }
                 // We have the cobble but not the sticks/planks: craft those.
                 if h.sticks < 2 && h.planks > 0 {
@@ -428,7 +468,7 @@ impl Brain {
                         ));
                     }
                     return self
-                        .dig_for(b, &["stone"], 8, "mine cobblestone for a furnace", m)
+                        .gather_stone(b, 8, "mine cobblestone for a furnace", m)
                         .or_else(|| Some(Decision::new(Intent::Explore, "need cobblestone", m)));
                 }
                 // Hold it: put it down. If nowhere is legal right here, dig a little
@@ -451,6 +491,11 @@ impl Brain {
             }
 
             Milestone::RawIron => {
+                if self.needs_supplies(b) && !self.reached_band {
+                    if let Some(d) = self.restock(b, m) {
+                        return Some(d);
+                    }
+                }
                 // 1. Anything already visible and in reach: take it.
                 if let Some(d) =
                     self.approach_or_dig(b, &["iron_ore", "deepslate_iron_ore"], "mine iron", m)
@@ -478,8 +523,29 @@ impl Brain {
                 //    dig forward, step forward, and when the lane ends shift one
                 //    block sideways and come back. That is what covers a level; a
                 //    single heading only ever sees one line of blocks.
-                self.branch_mine(b, m)
-                    .or_else(|| self.dig_down(b, "dig down to iron", m))
+                // In stone we are in the band: sweep, never sink. `dig_down` is only
+                // for reaching the band in the first place.
+                // Standing on stone means we are in the band. `feet` itself is the
+                // air cell the body occupies; the interesting cell is the one below.
+                let in_stone = (-3..=0).any(|dy| {
+                    b.block_at(&b.me.feet.offset(0, dy, 0))
+                        .map(|id| {
+                            matches!(id.path(), "stone" | "iron_ore" | "coal_ore" | "deepslate")
+                        })
+                        .unwrap_or(false)
+                });
+                if in_stone || self.reached_band {
+                    // Sweep. If branch mining cannot find an unseen face to open,
+                    // *walk* somewhere unseen rather than sinking: at this point the
+                    // agent is in the ore band and depth is not the problem,
+                    // coverage is. Digging here is what used to walk it to y=0.
+                    self.branch_mine(b, m).or_else(|| {
+                        Some(Decision::new(Intent::Explore, "sweep the band for iron", m))
+                    })
+                } else {
+                    self.dig_down(b, "dig down to iron", m)
+                        .or_else(|| self.branch_mine(b, m))
+                }
             }
 
             Milestone::IronIngots => {
@@ -634,12 +700,52 @@ impl Brain {
             && bz + 1.0 > pz - half
     }
 
+    /// Are we in the stone band yet?
+    ///
+    /// This is a question about *observation*, not a table: the agent is in the band
+    /// when it is standing in or on stone it has seen. A static `preferred_mine_y`
+    /// cannot answer it, because how much dirt is above the stone is a property of
+    /// the world, not the version — and answering it from the table is what made the
+    /// agent stop in dirt (nothing to mine) or sink past the ore (nothing left).
+    fn at_mine_level(&self, b: &Belief) -> bool {
+        if self.reached_band {
+            return true;
+        }
+        // "In stone" means stone at the feet, immediately below, or within a couple
+        // of blocks of the column — where a branch mine would be working.
+        (-3..=1).any(|dy| {
+            b.block_at(&b.me.feet.offset(0, dy, 0))
+                .map(|id| matches!(id.path(), "stone" | "iron_ore" | "coal_ore" | "deepslate"))
+                .unwrap_or(false)
+        })
+    }
+
+    /// The deepest the agent is willing to go, from the version and the surface.
+    ///
+    /// A *safety limit*, not a target. Descending stops when stone is reached; this
+    /// only stops the agent from tunnelling to bedrock if something goes wrong.
+    fn max_depth(&self, b: &Belief) -> Option<i32> {
+        let surface = b
+            .notes
+            .get("surface_y")
+            .and_then(|s| s.parse::<i32>().ok())?;
+        Some(self.version.preferred_mine_y(surface) - 12)
+    }
+
     /// Break the block immediately beneath the feet, if it is known and breakable.
     ///
     /// This is the simplest reliable way down: the block underfoot is almost always
     /// observed (the agent stands on it) and removing it steps the agent one block
     /// deeper, exposing the next one.
     fn dig_the_floor(&self, b: &Belief, verb: &str, m: Milestone) -> Option<Decision> {
+        if self.at_mine_level(b) {
+            return None;
+        }
+        if let Some(floor) = self.max_depth(b) {
+            if b.me.feet.y <= floor {
+                return None;
+            }
+        }
         let below = b.me.feet.below();
         let id = b.block_at(&below)?;
         if b.world.is_open(&below) || mc_knowledge::block_props(id).unbreakable {
@@ -648,6 +754,100 @@ impl Brain {
         Some(Decision::new(
             Intent::Dig { target: below },
             format!("{verb} at {below}"),
+            m,
+        ))
+    }
+
+    /// Gather cobblestone without descending past the mine level.
+    ///
+    /// Every "get more cobblestone" path funnels through here. Before this, the
+    /// furnace step happily dug the agent from y=3 to y=1 and out of the ore band,
+    /// which is why iron was never reachable.
+    fn gather_stone(
+        &mut self,
+        b: &Belief,
+        want: u32,
+        verb: &str,
+        m: Milestone,
+    ) -> Option<Decision> {
+        if b.inventory.count(&ItemId::new("cobblestone")) >= want {
+            return None;
+        }
+        // 1. Stone already visible and reachable: just mine it.
+        if let Some(d) = self.approach_or_dig(b, &["stone"], verb, m) {
+            if matches!(d.intent, Intent::Dig { .. }) || !self.at_mine_level(b) {
+                return Some(d);
+            }
+        }
+        if let Some(d) = self.scan_exposed(b, &["stone"], verb, m) {
+            return Some(d);
+        }
+        // 2. At the mine level: open a face beside us instead of going deeper.
+        if self.at_mine_level(b) {
+            if let Some(d) = self.branch_mine(b, m) {
+                return Some(d);
+            }
+        }
+        // 3. Not deep enough yet: go down one.
+        self.dig_the_floor(b, verb, m)
+    }
+
+    /// Get back to the surface when we need to (wood, shelter).
+    ///
+    /// The agent has no ladder, so the honest move is a staircase upward through
+    /// stone it has already seen — which is also how a player gets out of a mine.
+    /// Without this, needing wood underground strands it in the tunnel forever.
+    fn climb_toward_surface(&self, b: &Belief, m: Milestone) -> Option<Decision> {
+        let feet = b.me.feet;
+        let surface = b
+            .notes
+            .get("surface_y")
+            .and_then(|s| s.parse::<i32>().ok())?;
+        if feet.y >= surface - 1 {
+            return None;
+        }
+        // A cell one block up and one across: break the two cells above it, then
+        // step up. Keep it to known or clearly solid rock so no x-ray happens.
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let up = feet.offset(dx, 1, dz);
+            let head = up.above();
+            let up_known = b.block_at(&up).is_some();
+            let blocked = b
+                .block_at(&up)
+                .map(|id| !b.world.is_open(&up) && !mc_knowledge::block_props(id).unbreakable)
+                .unwrap_or(false);
+            if up_known && blocked {
+                return Some(Decision::new(
+                    Intent::Dig { target: up },
+                    format!("climb: break {up} to head up"),
+                    m,
+                ));
+            }
+            if up_known
+                && b.world.is_open(&up)
+                && b.block_at(&head)
+                    .map(|id| !b.world.is_open(&head) && !mc_knowledge::block_props(id).unbreakable)
+                    .unwrap_or(false)
+            {
+                return Some(Decision::new(
+                    Intent::Dig { target: head },
+                    format!("climb: clear {head}"),
+                    m,
+                ));
+            }
+            if b.world.is_open(&up) && b.world.is_open(&head) {
+                return Some(Decision::new(
+                    Intent::GoTo { target: up },
+                    format!("climb: step up to {up}"),
+                    m,
+                ));
+            }
+        }
+        // No staircase available here: back the way we came.
+        let back = feet.offset(0, 1, 0);
+        Some(Decision::new(
+            Intent::GoTo { target: back },
+            "climb: head back up",
             m,
         ))
     }
@@ -708,16 +908,47 @@ impl Brain {
         let feet = b.me.feet;
         let eye = b.me.eye_pos();
 
-        // Never sink further once we are at or below the ore band. Being stuck at
-        // bedrock with no frontier is worse than sweeping the level we are on.
-        if let Some(ore_y) = b.notes.get("ore_level").and_then(|v| v.parse::<i32>().ok()) {
-            if feet.y < ore_y {
-                return None;
+        // 1. An unseen cell touching known-open space at our level: open it. This is
+        //    the frontier of a tunnel.
+        if let Some(target) = self.next_frontier_at_level(b) {
+            if target.manhattan(&feet) <= 1 {
+                if let Some(id) = b.block_at(&target) {
+                    if !mc_knowledge::block_props(id).unbreakable
+                        && eye.distance_to(target.center()) <= REACH
+                        && target.neighbours6().iter().any(|n| b.world.is_open(n))
+                    {
+                        return Some(Decision::new(
+                            Intent::Dig { target },
+                            format!("prospect: break into unseen rock at {target}"),
+                            m,
+                        ));
+                    }
+                }
             }
         }
 
-        // 1. Head for the nearest *unseen* neighbour of known open space at our
-        //    level. Mining toward it necessarily exposes it.
+        // 2. No frontier here: walk to the nearest *known stone* and mine into it.
+        //    This is what actually finds a distant vein: the agent must travel to the
+        //    rock face, not stand in the tunnel it has already hollowed out.
+        if let Some(target) = self.nearest_known_stone(b) {
+            if eye.distance_to(target.center()) <= REACH {
+                return Some(Decision::new(
+                    Intent::Dig { target },
+                    format!("prospect: mine into stone at {target}"),
+                    m,
+                ));
+            }
+            let goal = self.walk_toward(b, target);
+            if goal != feet {
+                return Some(Decision::new(
+                    Intent::GoTo { target: goal },
+                    format!("prospect: travel to stone at {target}"),
+                    m,
+                ));
+            }
+        }
+
+        // 3. Nothing at this level at all: fall back to the old frontier walk.
         if let Some(target) = self.next_frontier_at_level(b) {
             if target.manhattan(&feet) <= 1 {
                 // Adjacent unknown: dig straight into it.
@@ -746,6 +977,44 @@ impl Brain {
             }
         }
         None
+    }
+
+    /// The nearest known stone/ore block at roughly the agent's depth.
+    fn nearest_known_stone(&self, b: &Belief) -> Option<BlockPos> {
+        let feet = b.me.feet;
+        let ids = ["stone", "iron_ore", "coal_ore", "deepslate"];
+        let mut best: Option<(i32, BlockPos)> = None;
+        for id in ids {
+            for p in b.world.find_known(&mc_types::BlockId::new(id)) {
+                if (p.y - feet.y).abs() > 2 {
+                    continue;
+                }
+                let d = p.manhattan(&feet);
+                if best.map(|(bd, _)| d < bd).unwrap_or(true) {
+                    best = Some((d, p));
+                }
+            }
+        }
+        best.map(|(_, p)| p)
+    }
+
+    /// One same-level step toward `goal`, preferring known-open cells.
+    fn walk_toward(&self, b: &Belief, goal: BlockPos) -> BlockPos {
+        let cur = b.me.feet;
+        let dx = (goal.x - cur.x).signum();
+        let dz = (goal.z - cur.z).signum();
+        let candidates = [
+            BlockPos::new(cur.x + dx, cur.y, cur.z),
+            BlockPos::new(cur.x, cur.y, cur.z + dz),
+            BlockPos::new(cur.x + dz, cur.y, cur.z + dx),
+            BlockPos::new(cur.x - dz, cur.y, cur.z - dx),
+        ];
+        for c in candidates {
+            if c != cur && b.world.is_open(&c) && b.world.is_open(&c.above()) {
+                return c;
+            }
+        }
+        cur
     }
 
     /// The nearest cell at the agent's own level that is *adjacent to known space
@@ -808,30 +1077,13 @@ impl Brain {
             feet.offset(0, 0, -1),
         ];
         for front in candidates {
-            // Stop descending a few blocks above the world floor. Iron spawns in a
-            // band under the surface, so sinking to bedrock is wasted work: the
-            // agent should level off and sweep sideways.
-            // Level off a few blocks under the surface, which is where the ore band
-            // starts in a shallow world. A player prospecting does not sink to
-            // bedrock: they stop near the stone and sweep sideways.
-            // Level off one block above the first stone seen: at that point the
-            // agent is standing in the stone band and can sweep it. `stone_y` is
-            // the y of the stone itself, so the floor for the feet is stone_y + 1.
-            let floor = b
-                .notes
-                .get("stone_y")
-                .and_then(|s| s.parse::<i32>().ok())
-                .map(|sy| sy + 1)
-                .or_else(|| {
-                    b.notes
-                        .get("surface_y")
-                        .and_then(|s| s.parse::<i32>().ok())
-                        .map(|sy| sy - 3)
-                });
-            if let Some(f) = floor {
-                if feet.y <= f {
-                    return None;
-                }
+            // Stop at the *version's* preferred mine level. This is where a player
+            // levels off and starts branch mining, and it is why `mc-knowledge`
+            // carries `preferred_mine_y` per release: y=12 on old worlds, y=15 on
+            // 1.18+. Digging past it (to y=2, above bedrock) is what previously
+            // skipped the entire ore band.
+            if self.at_mine_level(b) {
+                return None;
             }
             let Some(id) = b.block_at(&front) else {
                 continue;
@@ -902,6 +1154,56 @@ impl Brain {
         }
     }
 
+    /// Supplies to bank before going underground.
+    ///
+    /// The iron tier needs sticks for a pickaxe and gear, and planks as smelting
+    /// fuel. Getting these *before* descending is what stops the agent reaching the
+    /// surface-wood it cannot climb back to. A player cuts extra wood before a caving
+    /// trip for exactly this reason.
+    const STICKS_BEFORE_MINING: u32 = 8;
+    const PLANKS_BEFORE_MINING: u32 = 8;
+
+    /// Do we need to top up wood supplies before mining?
+    fn needs_supplies(&self, b: &Belief) -> bool {
+        b.inventory.count(&ItemId::new("stick")) < Self::STICKS_BEFORE_MINING
+            || b.inventory.count(&ItemId::new("oak_planks")) < Self::PLANKS_BEFORE_MINING
+    }
+
+    /// Bank sticks and planks: logs -> planks -> sticks, in that order.
+    fn restock(&mut self, b: &Belief, m: Milestone) -> Option<Decision> {
+        let sticks = b.inventory.count(&ItemId::new("stick"));
+        let planks = b.inventory.count(&ItemId::new("oak_planks"));
+        let logs = b.inventory.count(&ItemId::new("oak_log"));
+        if sticks < Self::STICKS_BEFORE_MINING && logs > 0 {
+            return Some(Decision::new(
+                Intent::Craft {
+                    recipe: "planks_from_log".into(),
+                    times: logs,
+                },
+                "restock: logs to planks",
+                m,
+            ));
+        }
+        if sticks < Self::STICKS_BEFORE_MINING && planks >= 2 {
+            return Some(Decision::new(
+                Intent::Craft {
+                    recipe: "stick_from_planks".into(),
+                    times: 1,
+                },
+                "restock: make sticks",
+                m,
+            ));
+        }
+        if (sticks < Self::STICKS_BEFORE_MINING || planks < Self::PLANKS_BEFORE_MINING)
+            && self
+                .approach_or_dig(b, LOGS, "restock: more wood", m)
+                .is_some()
+        {
+            return self.approach_or_dig(b, LOGS, "restock: more wood", m);
+        }
+        None
+    }
+
     /// Can the agent afford this recipe `times` over? Pure inventory arithmetic.
     pub fn can_afford(&self, b: &Belief, recipe_id: &str, times: u32) -> bool {
         let Some(r) = self.planner.recipe(recipe_id) else {
@@ -920,6 +1222,42 @@ impl Brain {
     /// material. Without this the agent issues a craft it cannot pay for, the
     /// transaction is a no-op, and the milestone never advances.
     fn or_gather(&self, b: &Belief, recipe_id: &str, verb: &str, m: Milestone) -> Option<Decision> {
+        // Before giving up on a craft, check whether the only missing input is
+        // something craftable from what we already hold. "Need iron" while holding
+        // 24 ingots is exactly this: the pickaxe also needs sticks.
+        if let Some(r) = self.planner.recipe(recipe_id) {
+            let missing_sticks = r.inputs.iter().any(|i| i.options().contains(&"stick"))
+                && b.inventory.count(&ItemId::new("stick")) < 2;
+            if missing_sticks {
+                // Affordability from the recipe itself, not a guessed threshold: the
+                // stick recipe wants *two* planks, and asking with one is a silent
+                // no-op that loops forever.
+                if self.can_afford(b, "stick_from_planks", 1) {
+                    return Some(Decision::new(
+                        Intent::Craft {
+                            recipe: "stick_from_planks".into(),
+                            times: 1,
+                        },
+                        "craft sticks for the recipe",
+                        m,
+                    ));
+                }
+                if b.inventory.count(&ItemId::new("oak_log")) >= 1 {
+                    return Some(Decision::new(
+                        Intent::Craft {
+                            recipe: "planks_from_log".into(),
+                            times: 1,
+                        },
+                        "craft planks for sticks",
+                        m,
+                    ));
+                }
+                return self
+                    .approach_or_dig(b, LOGS, "gather wood for sticks", m)
+                    .or_else(|| self.climb_toward_surface(b, m))
+                    .or_else(|| Some(Decision::new(Intent::Explore, "need wood for sticks", m)));
+            }
+        }
         let (ids, hint): (Vec<&str>, &str) = match recipe_id {
             "wooden_pickaxe" | "wooden_axe" | "wooden_shovel" | "wooden_sword"
             | "stick_from_planks" | "crafting_table" | "chest" => (LOGS.to_vec(), "wood"),

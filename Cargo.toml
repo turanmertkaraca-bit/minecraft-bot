@@ -35,7 +35,29 @@ mc-brain = { path = "crates/mc-brain" }
 # Light dev profiles: this project is developed on a memory-constrained host.
 [profile.dev]
 debug = 1
-incremental = true
+# Incremental was corrupting its cache on this host (the `profile.dev.package`
+# opt-level overrides rewrite the same cache entries). Correctness first; the
+# workspace builds in seconds regardless.
+incremental = false
+
+# Optimise the hot simulation crates even in dev builds. The simulator's cost is
+# dominated by the perception ray fan and the per-tick belief clone, which are
+# 10-20x slower unoptimised; that turns a 17-second test into a 2.5-minute one for
+# no debugging benefit. Everything else keeps full debug symbols.
+[profile.dev.package.mc-perception]
+opt-level = 3
+[profile.dev.package.mcbot-sim]
+opt-level = 3
+[profile.dev.package.mc-belief]
+opt-level = 3
+[profile.dev.package.mc-body]
+opt-level = 3
+[profile.dev.package.mc-brain]
+opt-level = 3
+[profile.dev.package.mc-knowledge]
+opt-level = 3
+[profile.dev.package.mc-conformance]
+opt-level = 2
 
 [profile.release]
 opt-level = 2

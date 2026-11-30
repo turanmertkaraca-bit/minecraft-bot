@@ -198,19 +198,23 @@ pub fn current_milestone(h: &Holdings) -> Milestone {
     if h.logs == 0 && h.planks == 0 {
         return Milestone::GetWood;
     }
-    // Still holding raw logs: turn them into planks.
-    if h.logs > 0 {
+    // Still holding raw logs: turn them into planks — but only while we do not yet
+    // have the tools. Once the toolchain exists, spare logs are *restock* material,
+    // not a reason to report the agent is back at the crafting stage. Without this
+    // guard the milestone oscillated every time the agent topped up wood.
+    let has_toolchain = h.wooden_pickaxe && h.stone_pickaxe;
+    if h.logs > 0 && !has_toolchain {
         return Milestone::BasicCrafting;
     }
     // Need a table (craft it, then place it).
-    if !h.has_table {
+    if !h.has_table && !has_toolchain {
         return Milestone::BasicCrafting;
     }
     // A table exists but is only in the inventory: place it. `has_table` is true
     // for a held item, so this is the one case where BasicCrafting is still right.
     // Guard on `table_item` so a *placed* table (has_table true, table_item false)
     // does not loop back here forever.
-    if h.table_item && !h.table_placed {
+    if h.table_item && !h.table_placed && !has_toolchain {
         return Milestone::BasicCrafting;
     }
     if !h.wooden_pickaxe {

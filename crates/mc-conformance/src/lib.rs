@@ -162,6 +162,10 @@ impl fmt::Display for Violation {
 /// separable from the vanilla ones.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rules {
+    /// Which Minecraft release we are playing on. Reach has been 4.5 for every
+    /// version we support, but the *drops* and *attack cooldown* differ, and the
+    /// checker must not accept last-version's behaviour on this one.
+    pub version: mc_knowledge::Version,
     /// Block reach in blocks (A1). 4.5 in survival.
     pub reach: f64,
     /// Rotation cap per tick in degrees (B4).
@@ -175,6 +179,7 @@ pub struct Rules {
 impl Default for Rules {
     fn default() -> Self {
         Rules {
+            version: mc_knowledge::Version::Latest,
             reach: REACH_SURVIVAL,
             max_turn_per_tick: MAX_TURN_PER_TICK,
             require_open_face: true,
@@ -187,6 +192,16 @@ impl Rules {
     /// The rules this project plays by: vanilla plus the roleplay rules.
     pub fn strict() -> Self {
         Self::default()
+    }
+
+    /// The rules for a specific release. Reach and break times are unchanged across
+    /// the versions we support, but the version is carried so checks that *do* vary
+    /// (drops, attack cooldown) can consult it rather than assume.
+    pub fn for_version(v: mc_knowledge::Version) -> Self {
+        Rules {
+            version: v,
+            ..Self::default()
+        }
     }
 
     /// Only what the server enforces. C1/C2-style self-restrictions off, so a
@@ -664,6 +679,19 @@ mod tests {
     }
 
     // ---- A1: reach ----
+
+    #[test]
+    fn rules_carry_a_version_and_reach_never_drifts() {
+        use mc_knowledge::Version;
+        for v in Version::ALL {
+            let r = Rules::for_version(v);
+            assert_eq!(r.version, v);
+            // The published reach for every supported version is 4.5.
+            assert_eq!(r.reach, v.block_reach());
+            assert_eq!(r.reach, REACH_SURVIVAL);
+        }
+        assert_eq!(Rules::default().version, Version::Latest);
+    }
 
     #[test]
     fn reach_is_four_and_a_half_blocks_eye_to_centre() {

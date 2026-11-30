@@ -177,18 +177,44 @@ impl World {
             n += 1;
             let x = 2 + (hash(n, 11) % (size as u32 - 4)) as i32;
             let z = 2 + (hash(n, 12) % (size as u32 - 4)) as i32;
-            // Iron lives underground: y in [5, ground_y - 5).
-            let lo = 5;
-            let hi = (ground_y - 5).max(lo + 1);
+            // Iron lives in the *stone* layer: above bedrock, below the dirt cap.
+            // superflat puts dirt at ground-4..ground-1, so stone is below ground-4.
+            let lo = 2;
+            let hi = (ground_y - 4).max(lo + 1);
             let y = lo + (hash(n, 13) % (hi - lo) as u32) as i32;
             for (dx, dy, dz) in [(0, 0, 0), (1, 0, 0), (0, 0, 1), (1, 0, 1)] {
                 let p = BlockPos::new(x + dx, y + dy, z + dz);
-                // Ore *replaces* stone underground; it is not placed in air.
-                if w.is_solid(&p) {
+                // Ore replaces *stone*, never dirt or air: iron spawns in the stone
+                // layer, and putting it in dirt made a shallow test world with ore
+                // above the stone the agent was mining.
+                if w.block(&p).map(|b| b.path() == "stone").unwrap_or(false) {
                     w.set(p, "iron_ore");
                 }
             }
             placed += 1;
+        }
+        w
+    }
+
+    /// A world generous with iron, for proving the full armour chain without waiting
+    /// for a sparse-ore search to stumble on enough.
+    pub fn rich_world(size: i32, ground_y: i32) -> Self {
+        let mut w = World::superflat(size, ground_y, 8);
+        // Dense veins through the whole stone layer.
+        let lo = 2;
+        let hi = (ground_y - 4).max(lo + 1);
+        for x in 1..size - 1 {
+            for z in 1..size - 1 {
+                for y in lo..hi {
+                    // Deterministic scatter: ~12% of stone cells become ore.
+                    if hash((x as u32) << 16 ^ (z as u32) << 8 ^ y as u32, 99) % 100 < 12 {
+                        let p = BlockPos::new(x, y, z);
+                        if w.block(&p).map(|b| b.path() == "stone").unwrap_or(false) {
+                            w.set(p, "iron_ore");
+                        }
+                    }
+                }
+            }
         }
         w
     }

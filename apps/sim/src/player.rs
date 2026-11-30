@@ -137,16 +137,46 @@ impl PlayerSim {
         self.move_axis(world, 1, self.velocity.y);
         self.move_axis(world, 2, self.velocity.z);
 
-        // Ground check: is the cell directly under the feet solid, and are we not
-        // moving upward? `feet_block` uses floor(), so a player resting exactly at
-        // y = 8.0 occupies cell y = 8 and its support is cell y = 7.
-        let support = self.feet_block().below();
-        let supported = world.is_solid(&support);
-        if supported && self.velocity.y <= 0.0 {
-            self.on_ground = true;
-            self.velocity.y = 0.0;
-            // Rest exactly on the top face of the supporting block.
-            self.pos.y = (support.y + 1) as f64;
+        // Ground check: is *anything* under the player's box solid, and are we not
+        // moving upward? Two things were wrong before: it looked only at
+        // `feet_block().below()`, which misses a player whose feet are a fraction
+        // above the block after a step-up (floor() still reads the cell *above* the
+        // ground); and the "rest exactly on top" snap pushed the player into the
+        // block when they were already flush. This checks the whole footprint.
+        let half = WIDTH / 2.0;
+        let mut support_top: Option<f64> = None;
+        // Check the cells under the footprint, and a couple below, so a fast fall
+        // (velocity is up to -3.92 blocks/tick) still finds the ground it is about
+        // to hit rather than tunnelling through it.
+        for gx in [
+            (self.pos.x - half).floor() as i32,
+            (self.pos.x + half - 1e-9).floor() as i32,
+        ] {
+            for gz in [
+                (self.pos.z - half).floor() as i32,
+                (self.pos.z + half - 1e-9).floor() as i32,
+            ] {
+                for dy in 0..=4 {
+                    let cell = BlockPos::new(gx, (self.pos.y).floor() as i32 - dy, gz);
+                    if !world.is_solid(&cell) {
+                        continue;
+                    }
+                    let top = (cell.y + 1) as f64;
+                    if top <= self.pos.y + 1e-6 {
+                        support_top = Some(support_top.map_or(top, |t| t.max(top)));
+                    }
+                    break; // the first solid below the footprint is the ground
+                }
+            }
+        }
+        if let Some(top) = support_top {
+            if self.velocity.y <= 0.0 {
+                self.on_ground = true;
+                self.velocity.y = 0.0;
+                self.pos.y = top;
+            } else {
+                self.on_ground = false;
+            }
         } else {
             self.on_ground = false;
         }
@@ -166,17 +196,24 @@ impl PlayerSim {
             _ => next.z += delta,
         }
 
-        // Step up a single block if that unblocks the move horizontally.
-        if axis != 1 && self.on_ground && block_at_player(world, next).is_some() {
-            let up = Vec3::new(next.x, next.y + STEP_HEIGHT, next.z);
+        // Step up a single block if that unblocks the move horizontally. The player
+        // must be *on the ground or rising*: a jump lifts them, and this is what
+        // turns that jump into a step onto the ledge.
+        if axis != 1 && block_at_player(world, next).is_some() {
+            let up = Vec3::new(next.x, next.y + 1.0, next.z);
             if block_at_player(world, up).is_none() {
                 next.y += 1.0;
+                // Land on the ledge rather than continuing the arc downward.
                 self.velocity.y = 0.0;
             }
         }
 
         if block_at_player(world, next).is_none() {
             self.pos = next;
+            if axis != 1 {
+                self.on_ground = false;
+                // The next vertical resolve will re-establish ground contact.
+            }
         } else {
             // Blocked: kill velocity on this axis so we slide along the other.
             match axis {
