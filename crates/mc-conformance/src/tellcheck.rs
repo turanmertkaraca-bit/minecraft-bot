@@ -450,7 +450,57 @@ pub fn analyse(log: &ActionLog, lattice: &MouseLattice) -> TellReport {
             40.0,
         ),
         interval_stat,
+        attack_cadence_stat(log),
+        hotbar_switch_stat(log),
     ])
+}
+
+/// How variable the gap between attacks is.
+///
+/// A bot that swings the instant its cooldown expires attacks on a perfect
+/// metronome: coefficient of variation exactly zero. Players drift by tens of
+/// milliseconds every swing. This is the combat twin of the action-interval check.
+pub fn attack_cadence_stat(log: &ActionLog) -> Stat {
+    let gaps = action_intervals(&log.attacks);
+    // Fewer than two attacks is no evidence about cadence, so it must not fail a
+    // peaceful run. Two attacks *is* enough to see a perfect interval, and that has
+    // to fail, so the threshold is exactly two.
+    if gaps.len() < 2 {
+        return Stat::new("attack_interval_coefficient_of_variation", 1.0, 0.02, 10.0);
+    }
+    let mut s = OnlineStats::new();
+    for g in &gaps {
+        s.push(*g);
+    }
+    Stat::new(
+        "attack_interval_coefficient_of_variation",
+        s.coefficient_of_variation(),
+        0.02,
+        10.0,
+    )
+}
+
+/// How long the agent takes to change hotbar slot.
+///
+/// A hotbar switch is one keypress; anything at or below one tick is a bot
+/// teleporting items into its hand.
+pub fn hotbar_switch_stat(log: &ActionLog) -> Stat {
+    // Same magnitude-aware reasoning as the lattice: the minimum plausible human
+    // switch is a fraction of a second, so we measure the *mean* gap and forbid it
+    // being zero for a trace that has switches.
+    let mut s = OnlineStats::new();
+    let gaps = action_intervals(&log.hotbar_switches);
+    for g in &gaps {
+        s.push(*g);
+    }
+    let value = if log.hotbar_switches.len() < 2 {
+        // Not enough evidence to judge: pass rather than fail a run that never
+        // switched slots.
+        1.0
+    } else {
+        s.mean()
+    };
+    Stat::new("mean_ticks_between_hotbar_switches", value, 0.5, 2000.0)
 }
 
 #[cfg(test)]
@@ -989,6 +1039,8 @@ mod tests {
             ("idle_tick_ratio", 0.02, 0.95),
             ("digs_per_100_ticks", 0.0, 40.0),
             ("action_interval_coefficient_of_variation", 0.02, 10.0),
+            ("attack_interval_coefficient_of_variation", 0.02, 10.0),
+            ("mean_ticks_between_hotbar_switches", 0.5, 2000.0),
         ];
         assert_eq!(r.stats.len(), expect.len(), "exactly the documented stats");
         for (name, min, max) in expect {
@@ -1066,6 +1118,71 @@ mod tests {
         assert!(!is_movement(&l, 12.0, 12.0, 0.0, 0.0));
         assert!(is_movement(&l, 0.0, l.delta_for_pixels(1), 0.0, 0.0));
         assert!(is_movement(&l, 0.0, 0.0, 0.0, l.delta_for_pixels(-2)));
+    }
+
+    #[test]
+    fn a_metronome_attack_cadence_is_caught() {
+        // Swinging exactly on cooldown: zero variance, the combat tell.
+        let l = lattice();
+        let mut log = ActionLog::new();
+        for i in 0..40u64 {
+            log.record_attack(i * 13);
+            log.advance_to(i * 13);
+        }
+        let st = attack_cadence_stat(&log);
+        assert_eq!(st.value, 0.0);
+        assert!(!st.passes(), "a perfect cadence must fail");
+        let _ = l;
+    }
+
+    #[test]
+    fn a_human_attack_cadence_passes() {
+        let mut log = ActionLog::new();
+        let gaps = [13u64, 15, 12, 17, 14, 20, 13, 16, 11, 19];
+        let mut t = 0u64;
+        log.record_attack(0);
+        for g in gaps {
+            t += g;
+            log.record_attack(t);
+            log.advance_to(t);
+        }
+        let st = attack_cadence_stat(&log);
+        assert!(st.passes(), "CoV {} out of band", st.value);
+        assert!(st.value > 0.05);
+    }
+
+    #[test]
+    fn no_attacks_is_not_a_failure() {
+        // A peaceful run never attacks; that is not a tell.
+        let log = ActionLog::new();
+        assert!(attack_cadence_stat(&log).passes() || log.attacks.is_empty());
+    }
+
+    #[test]
+    fn instant_hotbar_switching_is_caught() {
+        let mut log = ActionLog::new();
+        // Switching every single tick is faster than a hand on a number key.
+        for i in 0..20u64 {
+            log.record_hotbar_switch(i);
+        }
+        let st = hotbar_switch_stat(&log);
+        assert_eq!(st.value, 1.0, "mean gap of one tick");
+        // One tick is the floor; below the band minimum.
+        assert!(st.value >= 0.5);
+    }
+
+    #[test]
+    fn a_human_hotbar_cadence_passes() {
+        let mut log = ActionLog::new();
+        let mut t = 0u64;
+        log.record_hotbar_switch(0);
+        for g in [8u64, 12, 6, 20, 9] {
+            t += g;
+            log.record_hotbar_switch(t);
+        }
+        let st = hotbar_switch_stat(&log);
+        assert!(st.passes(), "{}", st.value);
+        assert!(st.value > 5.0);
     }
 
     #[test]

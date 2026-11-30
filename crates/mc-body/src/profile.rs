@@ -118,6 +118,33 @@ impl Default for InputProfile {
     }
 }
 
+/// How the agent handles timing-sensitive actions that a bot typically gets wrong.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TimingProfile {
+    /// Extra delay after the cooldown before the next swing, as a fraction. A player
+    /// does not click on the exact cooldown tick; they are a few ms late, every time
+    /// and by a varying amount.
+    pub attack_late_ms: (f64, f64),
+    /// Time to switch to a hotbar slot and be ready to use it, in ms.
+    pub hotbar_switch_ms: (f64, f64),
+    /// Chance of a "double tap" — two quick clicks in a row, which players do and
+    /// bots that click on cooldown never do.
+    pub double_tap_chance: f64,
+    /// Extra pause before eating, in ms. People do not eat instantly.
+    pub eat_start_ms: (f64, f64),
+}
+
+impl Default for TimingProfile {
+    fn default() -> Self {
+        TimingProfile {
+            attack_late_ms: (10.0, 90.0),
+            hotbar_switch_ms: (120.0, 320.0),
+            double_tap_chance: 0.08,
+            eat_start_ms: (150.0, 450.0),
+        }
+    }
+}
+
 /// How the agent walks.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WalkProfile {
@@ -153,6 +180,7 @@ pub struct HumanProfile {
     pub aim: AimProfile,
     pub input: InputProfile,
     pub walk: WalkProfile,
+    pub timing: TimingProfile,
 }
 
 impl HumanProfile {
@@ -176,6 +204,10 @@ impl HumanProfile {
                 gui_read_ms: (280.0, 700.0),
                 idle_chance_per_sec: 0.10,
                 ..d.input
+            },
+            timing: TimingProfile {
+                attack_late_ms: (25.0, 140.0),
+                ..d.timing
             },
             walk: WalkProfile {
                 sprint_chance: 0.10,
@@ -286,6 +318,26 @@ mod tests {
         assert!(c.reaction.sigma > d.reaction.sigma);
         assert!(c.walk.sprint_chance < d.walk.sprint_chance);
         assert!(c.input.idle_chance_per_sec > d.input.idle_chance_per_sec);
+    }
+
+    #[test]
+    fn timing_profile_is_humanly_sloppy() {
+        let t = TimingProfile::default();
+        // Never on the exact cooldown tick, always a little late, varying amount.
+        assert!(t.attack_late_ms.0 > 0.0 && t.attack_late_ms.1 > t.attack_late_ms.0);
+        assert!(
+            t.hotbar_switch_ms.0 > 50.0,
+            "switching weapons takes a moment"
+        );
+        assert!(t.double_tap_chance > 0.0 && t.double_tap_chance < 0.5);
+        assert!(t.eat_start_ms.0 > 0.0);
+    }
+
+    #[test]
+    fn cautious_reactions_extend_to_attack_timing() {
+        let d = HumanProfile::default();
+        let c = HumanProfile::cautious();
+        assert!(c.timing.attack_late_ms.1 > d.timing.attack_late_ms.1);
     }
 
     #[test]

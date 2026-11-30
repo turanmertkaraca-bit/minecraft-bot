@@ -542,6 +542,12 @@ pub struct ActionLog {
     pub idle_ticks: BTreeSet<u64>,
     pub total_ticks: u64,
     pub violations: Vec<String>,
+    /// Ticks at which the agent attacked, so attack cadence can be audited. A bot
+    /// that swings exactly on cooldown has zero variance in its interval and is
+    /// trivially detectable; a player is always a little early or late.
+    pub attacks: Vec<u64>,
+    /// Ticks at which the agent switched hotbar slot, for switch-latency auditing.
+    pub hotbar_switches: Vec<u64>,
 }
 
 impl ActionLog {
@@ -571,6 +577,14 @@ impl ActionLog {
     /// denominator. Called once per tick by the simulator/adapter.
     pub fn advance_to(&mut self, tick: u64) {
         self.total_ticks = self.total_ticks.max(tick + 1);
+    }
+
+    pub fn record_attack(&mut self, tick: u64) {
+        self.attacks.push(tick);
+    }
+
+    pub fn record_hotbar_switch(&mut self, tick: u64) {
+        self.hotbar_switches.push(tick);
     }
 
     pub fn record_violation(&mut self, v: &Violation) {

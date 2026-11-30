@@ -123,7 +123,7 @@ fn a_trace_built_from_the_public_api_audits_clean() {
     let report: TellReport = tellcheck::analyse(&log, &lattice);
     assert!(report.is_clean(), "{}", report.render());
     assert_eq!(report.failures().len(), 0);
-    assert_eq!(report.stats.len(), 9);
+    assert_eq!(report.stats.len(), 11);
 
     // The report renders deterministically and shows its numbers.
     let rendered = report.render();

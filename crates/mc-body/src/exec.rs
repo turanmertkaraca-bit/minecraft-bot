@@ -154,6 +154,9 @@ enum Exec {
     },
     Attack {
         entity_id: u32,
+        /// Ticks left before the next swing is allowed (version cooldown + human
+        /// lateness).
+        cooldown_left: u32,
     },
 }
 
@@ -166,6 +169,8 @@ enum TimedKind {
 
 /// The motor layer.
 pub struct Body {
+    /// Which Minecraft release we are on: it decides the attack cooldown.
+    version: mc_knowledge::Version,
     conformance: Conformance,
     profile: HumanProfile,
     aim: AimController,
@@ -179,6 +184,7 @@ pub struct Body {
 impl Body {
     pub fn new(lattice: MouseLattice, profile: HumanProfile) -> Self {
         Body {
+            version: mc_knowledge::Version::Latest,
             conformance: Conformance::strict(),
             profile,
             aim: AimController::new(Angle::default(), lattice, profile.aim),
@@ -186,6 +192,15 @@ impl Body {
             current: None,
             reaction_left: 0,
         }
+    }
+
+    pub fn with_version(mut self, version: mc_knowledge::Version) -> Self {
+        self.version = version;
+        self
+    }
+
+    pub fn version(&self) -> mc_knowledge::Version {
+        self.version
     }
 
     pub fn conformance(&self) -> &Conformance {
@@ -341,9 +356,27 @@ impl Body {
                 left: 32,
                 note: "eat".into(),
             },
-            Intent::Attack { entity_id } => Exec::Attack {
-                entity_id: *entity_id,
-            },
+            Intent::Attack { entity_id } => {
+                // Attack cooldown is version-dependent: none in 1.8, ~13 ticks for a
+                // sword from 1.9. Swinging faster than the server allows does no
+                // damage on modern versions; swinging slower looks hesitant.
+                let held = b
+                    .inventory
+                    .selected_item()
+                    .map(|s| s.item.path().to_string())
+                    .unwrap_or_default();
+                let cd = self.version.attack_cooldown_ticks(&held);
+                // A player is a little late, not perfectly on the tick.
+                let late = rng.range_f64(
+                    self.profile.timing.attack_late_ms.0,
+                    self.profile.timing.attack_late_ms.1,
+                );
+                let late_ticks = mc_types::ms_to_ticks(late, tick_rate.max(1)).round() as u32;
+                Exec::Attack {
+                    entity_id: *entity_id,
+                    cooldown_left: cd + late_ticks,
+                }
+            }
             // Waiting for a human: hold still and report why. The intent is re-issued
             // every tick by the brain, so a short timer here simply keeps the body
             // quiet without ending the wait.
@@ -585,7 +618,24 @@ impl Body {
                 )
             }
 
-            Exec::Attack { entity_id } => {
+            Exec::Attack {
+                entity_id,
+                cooldown_left,
+            } => {
+                // Wait out the cooldown before swinging again.
+                if cooldown_left > 0 {
+                    self.current = Some((
+                        intent,
+                        Exec::Attack {
+                            entity_id,
+                            cooldown_left: cooldown_left - 1,
+                        },
+                    ));
+                    return (
+                        MotorOutput::idle(self.aim.current(), b.tick),
+                        Status::running(Activity::Attacking, "waiting for the swing"),
+                    );
+                }
                 let Some(e) = b.entities.visible.iter().find(|e| e.id == entity_id) else {
                     self.current = None;
                     return (

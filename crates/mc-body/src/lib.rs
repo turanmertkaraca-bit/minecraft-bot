@@ -312,6 +312,76 @@ mod tests {
     }
 
     #[test]
+    fn a_1_8_attack_does_not_wait_for_a_cooldown() {
+        // 1.8 has no attack cooldown; a bot that waits there fights wrong.
+        use mc_belief::SeenEntity;
+        let (mut b, _) = belief_with_log();
+        b.me.pos = Vec3::new(0.5, 64.0, 0.5);
+        b.entities.visible.push(SeenEntity {
+            id: 1,
+            kind: mc_belief::EntityKind::Zombie,
+            pos: Vec3::new(1.5, 64.0, 0.5),
+            distance: 1.0,
+            reachable: true,
+        });
+        let mut body = Body::new(
+            MouseLattice::new(MouseSensitivity::DEFAULT),
+            HumanProfile::default(),
+        )
+        .with_version(mc_knowledge::Version::V1_8);
+        let mut rng = Rng::from_seed(1);
+        assert!(body.begin(Intent::Attack { entity_id: 1 }, &b, &mut rng, 20));
+        let mut swings = 0;
+        for t in 0..80u64 {
+            b.tick = t;
+            let (m, s) = body.tick(&b, None, &mut rng, 20);
+            if m.input.attack {
+                swings += 1;
+            }
+            if s.finished {
+                break;
+            }
+        }
+        assert_eq!(swings, 1, "1.8 should swing on the first ready tick");
+    }
+
+    #[test]
+    fn a_modern_attack_waits_for_the_cooldown() {
+        use mc_belief::SeenEntity;
+        let (mut b, _) = belief_with_log();
+        b.inventory.add(mc_types::ItemId::new("iron_sword"), 1);
+        b.inventory.selected = 0;
+        b.entities.visible.push(SeenEntity {
+            id: 1,
+            kind: mc_belief::EntityKind::Zombie,
+            pos: Vec3::new(1.5, 64.0, 0.5),
+            distance: 1.0,
+            reachable: true,
+        });
+        let mut body = Body::new(
+            MouseLattice::new(MouseSensitivity::DEFAULT),
+            HumanProfile::default(),
+        )
+        .with_version(mc_knowledge::Version::Latest);
+        let mut rng = Rng::from_seed(1);
+        assert!(body.begin(Intent::Attack { entity_id: 1 }, &b, &mut rng, 20));
+        let mut first_swing_at = None;
+        for t in 0..80u64 {
+            b.tick = t;
+            let (m, s) = body.tick(&b, None, &mut rng, 20);
+            if m.input.attack && first_swing_at.is_none() {
+                first_swing_at = Some(t);
+            }
+            if s.finished {
+                break;
+            }
+        }
+        let at = first_swing_at.expect("never swung");
+        // Reaction delay + 13-tick sword cooldown + a little lateness.
+        assert!(at >= 13, "swung at tick {at}, before the cooldown");
+    }
+
+    #[test]
     fn eat_holds_use_for_32_ticks() {
         let (mut b, _) = belief_with_log();
         b.inventory.add(mc_types::ItemId::new("bread"), 1);

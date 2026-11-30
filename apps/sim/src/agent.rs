@@ -152,6 +152,9 @@ impl AgentLoop {
     pub fn with_version(mut self, version: mc_knowledge::Version) -> Self {
         self.version = version;
         self.brain = self.brain.clone().with_version(version);
+        // Rebuild the body with the version so attack cooldown matches the server.
+        let lattice = mc_types::MouseLattice::new(mc_types::MouseSensitivity::DEFAULT);
+        self.body = mc_body::Body::new(lattice, *self.body.profile()).with_version(version);
         self
     }
 
@@ -393,6 +396,9 @@ impl AgentLoop {
         self.log.advance_to(self.tick);
         if motor.is_idle() {
             self.log.mark_idle(self.tick);
+        }
+        if motor.input.attack {
+            self.log.record_attack(self.tick);
         }
         self.log.record_turn(
             self.player.yaw,
