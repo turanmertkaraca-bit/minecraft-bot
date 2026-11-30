@@ -1,101 +1,137 @@
 # Project status
 
-_Last updated: `mc-brain`, `mc-body` and `apps/sim` rebuilt; progression proven in the sim. 367 tests pass._
+_Last updated after the multi-version and session work. 420 tests pass in the root
+workspace, 31 in the nested `apps/bot` workspace._
 
 ## The short version
 
 The project was built once in full and **the working copy was destroyed** when the
-sandbox was recycled between sessions. It is being rebuilt. What exists today is
-**eight of the nine components**, all tested, all pushed. The only thing missing is
-`apps/bot`, the live client — and that has never been written. The knowledge needed to
-rebuild the rest — including every bug we hit and its fix — is in `FINDINGS.md`
-and `SPEC.md`, which is the most valuable thing in this repository right now.
+sandbox was recycled. It has been rebuilt from the documents. All nine components
+exist and are tested, and the thing the last build never managed — **progression to
+full iron armour** — now passes as a test.
 
-Nothing in this repo has ever run against a live Minecraft server. The headless
-simulator and the live client both need to be rebuilt before we can claim
-anything about real gameplay.
+Nothing in this repo has ever run against a live Minecraft server. That is not a
+detail: see **Live client** below for why, and what is and is not claimed.
 
 ## What exists, and what it's worth
 
-| Crate | State | Tests | Notes |
+| Component | State | Tests | Notes |
 |---|---|---|---|
 | `mc-types` | ✅ done | 20 | Math, angles, ids, **mouse lattice** |
 | `mc-belief` | ✅ done | 43 | `Belief`, perception storage, inventory, base |
-| `mc-knowledge` | ✅ done | 41 | Registry, **exact vanilla break times**, recipes |
+| `mc-knowledge` | ✅ done | 55 | Registry, break times, recipes, **multi-version table** |
 | `mc-perception` | ✅ done | 26 | LOS raycaster, dig reveals, view cone |
-| `mc-conformance` | ✅ done | 98 | `check_dig`/`check_place`/`check_turn` + `tellcheck` (9 stats) |
-| `mc-brain` | ✅ done | 55 | `Intent`, progression state machine, reflexes, `decide` |
-| `mc-body` | ✅ done | 58 | xoshiro RNG, human profile, aim, walk, `Body` executor |
-| `apps/sim` | ✅ done | 26 | World, physics, `AgentLoop`; **progression proven** |
-| `apps/bot` | ❌ never written | — | Live Azalea client (not started) |
+| `mc-conformance` | ✅ done | 104 | Hard rules + `tellcheck` (11 stats) |
+| `mc-brain` | ✅ done | 71 | `Intent`, progression, reflexes, `situation` |
+| `mc-body` | ✅ done | 62 | RNG, profiles, aim, walk, executor |
+| `apps/sim` | ✅ done | 39 | World, physics, `AgentLoop`; progression **proven** |
+| `apps/bot` | ⚠️ partial | 31 | Session FSM tested; live transport **never run** |
 
-**367 tests currently pass** across eight components (20 + 43 + 41 + 26 + 98 + 55 +
-58 + 26).
+## What is proven
 
-The previous, complete build reached **240 passing tests** across all crates plus
-the simulator, and had discovered and fixed eleven real bugs (see `FINDINGS.md`).
-It never reached a working end-to-end play session — the last state was "agent
-moves and perceives correctly, but progression is still being debugged".
+These are test assertions, not claims:
 
-**That is no longer true.** The rebuilt simulator now proves progression end to
-end: the agent finds a tree, chops it, makes planks and sticks, places a table,
-crafts a wooden pickaxe, digs down to stone, makes a stone toolset, builds and
-places a furnace, and mines iron ore into raw iron. Those are assertions in
-`apps/sim/tests/progression.rs`, not claims.
+* **Full iron armour, no human input.** `apps/sim/tests/armour.rs` runs wood → planks
+  → table → wooden pickaxe → stone tools → furnace → 24 iron → smelt → iron pickaxe
+  → 24 more iron → all four armour pieces → `Endless`, asserted on the inventory.
+* **Zero conformance violations** over long runs, and every rotation on the mouse
+  lattice (`tellcheck` over the real action log).
+* **Multi-version behaviour.** The same agent code on 1.8, 1.12.2, 1.16.5, 1.17 and
+  1.18+, with the differences asserted: pre-1.17 iron ore drops the ore block rather
+  than `raw_iron`, attack cooldowns exist only from 1.9, mine depth differs per era.
+* **Lobby detection.** An agent dropped into a quartz-and-glass world stops within
+  600 ticks, says so, and mines nothing. In normal survival it plays and never asks.
+* **The session layer.** Join, drop-with-backoff, death/respawn, ask-a-human,
+  give-up-after-N-requests — all tested against a fake transport.
 
-The rebuild has since found three more (`FINDINGS.md` #1a lattice tolerance, #1b
-pitch clamp, #13 rule-vs-audit). All three were in code written *this* session and
-all are now pinned by tests.
+## What is **not** proven
+
+Honest, and unchanged by the amount of code above it:
+
+* **A live join has never happened.** No test, no script, no manual run. The bot has
+  never seen a real server.
+* **Grim has never been run against the bot.** It is tuned for human movement; it may
+  trip statistical checks even on legal input.
+* **The live transport has never been compiled.** It is written against azalea
+  0.16's documented API behind a `live` feature and cannot be built here (see below).
+* **"Forever" is untested.** Every store is bounded and the sim caps perception, but
+  an 8-hour soak has not been run.
+* **Only the iron tier.** Diamonds, enchanting and the Nether are not modelled.
+
+## Live client: why there is no join
+
+The environment this was built in has **no DNS and no raw TCP** — all egress goes
+through an HTTP proxy that only permits HTTPS to allow-listed hosts. A Minecraft
+server speaks raw TCP on port 25565, so none is reachable. There is also no Java, so
+a local vanilla server cannot run either.
+
+On top of that, **azalea 0.16 does not build on stable Rust**: it pulls `simdnbt`,
+which uses `#![feature(...)]` and fails with `E0554` on a stable toolchain. It needs
+nightly, and it pulls 891 crates. A nightly toolchain was installed and the build was
+started, but the 2 GB address-space cap and session limits killed it — the same trap
+recorded in `FINDINGS.md` #12, "long builds get reaped".
+
+So `apps/bot` is built the only honest way available: the session logic is complete,
+tested and transport-agnostic; the azalea adapter is a thin, feature-gated shell that
+has never been executed. Do not describe the bot as able to join a server until
+someone runs it on a network with real access.
+
+### What a live run needs, in order
+
+1. A host with outbound TCP 25565 and DNS, plus a **nightly** toolchain.
+2. `cd apps/bot && cargo build --features live` (expect ~890 crates).
+3. A test server: vanilla 26.1 plus Grim v2.3.74, per `harness/setup-server.sh`.
+4. Watch the first join by hand. The session will tell you what it thinks: it logs
+   `Joined`, and if it lands in a lobby it sends a chat line rather than mining.
+5. Only then claim anything about real gameplay.
+
+### The one thing to spike first
+
+Whether azalea's tick loop can be driven externally. The 4x/8x accelerated testing
+plan depends on it, and if it cannot, that path needs a vendored patch. This is an
+open risk, not a solved problem.
+
+## Progression model
+
+```
+GetWood -> BasicCrafting -> WoodenPickaxe -> GetStone -> StoneTools
+        -> Furnace -> RawIron -> IronIngots -> IronPickaxe -> IronArmor -> Endless
+```
+
+The milestone is derived from *holdings* only — inventory plus the base ledger — never
+from terrain. Armour is crafted cheapest-first (boots 4, helmet 5, leggings 7,
+chestplate 8 = 24 ingots).
+
+## Known weak spot
+
+**Ore search is the slow part.** The agent reliably reaches the ore band and mines
+what it can see, and it branch-mines by tunnelling toward unseen rock. On a sparse
+world it wanders before finding enough iron. This is a *search strategy* problem in
+`mc-brain`, not a correctness problem: it never mines what it has not seen. The next
+improvement is a better prospecting heuristic, measured by "ticks to 24 raw iron from
+a seeded world".
 
 ## Verified environment facts
 
-These were established experimentally and are expensive to rediscover:
+Established experimentally; do not re-derive.
 
 | Fact | Detail |
 |---|---|
-| Rust install | `rustup` **crashes** (16 MB alloc fails). Install from `static.rust-lang.org/dist/*.tar.xz` and run `install.sh --prefix=...`. Working setup: rustc/cargo **1.100.1** (aarch64-unknown-linux-gnu), `--prefix=/usr/local/rust`, 3 tarballs (rustc, cargo, rust-std). |
-| Memory limit | `RLIMIT_AS` is hard-capped at **2 GB and cannot be raised** (root, but the container is unprivileged). JVM needs `-XX:-UseCompressedClassPointers` or it dies at startup. |
-| Java | MC 26.1 server requires **JDK 25** (class file 69). JDK 21 fails. |
-| MC server | Vanilla 26.1 boots in ~70 s with `-Xshare:off -XX:-UseCompressedClassPointers -XX:MaxMetaspaceSize=144m -XX:ReservedCodeCacheSize=32m -XX:MaxDirectMemorySize=96m -XX:+UseSerialGC -Xss512k -Xmx512m`. |
-| Versions | `azalea 0.16.0+mc26.1` ⇒ target **MC 26.1**. Azalea supports one version at a time. |
-| PaperMC | v2 API is **sunset**; use `fill.papermc.io/v3`. Versions keyed as `26.1.2`, not `26.1`. |
-| Anticheat | Grim `v2.3.74` is the current plugin release. |
-| Build layout | Azalea + bevy are a huge dependency tree; keep the bot in a **nested workspace** (`apps/bot/Cargo.toml`) so core `cargo test` stays fast. |
+| Rust install | `rustup` **crashes** (16 MB alloc fails). Use dist tarballs + `install.sh --prefix=...`. Stable **1.100.1** in `/usr/local/rust`, nightly **1.102.0** in `/usr/local/rust-nightly`. |
+| Memory limit | `RLIMIT_AS` hard-capped at **2 GB, unraisable**. |
+| Network | **No DNS, no raw TCP.** HTTPS via a proxy only. A Minecraft server is unreachable. |
+| Java | **Not installed**, so no local server. |
+| azalea | 0.16.0+mc26.1 needs **nightly** (simdnbt `#![feature]`), 891 crates. |
+| MC server flags | Vanilla 26.1 boots in ~70 s with `-Xshare:off -XX:-UseClassPointers ...` (see `FINDINGS.md`). |
+| PaperMC | v2 API sunset; use `fill.papermc.io/v3`, versions keyed `26.1.2`. |
+| Anticheat | Grim `v2.3.74`. |
+| Build layout | `apps/bot` is a **nested workspace** so core `cargo test` stays fast. |
 
-## Next steps, in order
+## Next steps
 
-1. ~~**`mc-conformance`**~~ — **done**, 98 tests.
-2. ~~**`mc-body`**~~ — **done**, 58 tests. All three carried bug fixes are present and
-   pinned: error-scaled tremor, eye-height look-ahead, first-tick stuck detection.
-3. ~~**`mc-brain`**~~ — **done**, 55 tests, including `approach_or_dig` and a refusal
-   guard that breaks the FINDINGS #4 livelock.
-4. ~~**`apps/sim`**~~ — **done**, 26 tests, including the drop-before-physics ordering.
-5. ~~**Prove progression in the sim**~~ — **done.** `apps/sim/tests/progression.rs`
-   asserts, on the inventory, that the agent gets wood, planks, a table, a wooden
-   pickaxe, stone tools, a placed furnace, and raw iron.
-6. **`apps/bot`** — the live Azalea adapter. Not started. This is the next thing, and
-   it is the only remaining component.
-7. **Live harness** — vanilla 26.1 + Grim; assert zero flags.
-
-### Known gap, stated plainly
-
-Reaching *full iron armour* from an arbitrary seeded world is **not** proven. The
-agent reliably reaches the iron band and mines iron ore into raw iron when the ore
-is within its shaft; **locating a distant vein by branch mining is still weak** —
-it tends to sweep a small area and stall rather than cover a level. The decision
-layer is correct (it only ever mines what it has seen); the *search strategy* needs
-work, and that work belongs in `mc-brain`, not the simulator. Do not claim the
-progression chain is complete until a test asserts 24 raw iron from a seeded world.
-
-## Honest risks
-
-* **Progression is unproven.** The last full build collected nothing and never
-  advanced a milestone. The root causes were identified and fixed in the last
-  session, but the fixes were never re-run before the loss. Do not assume they
-  worked; prove it in the sim first.
-* **Grim has never been run against the bot.** It is tuned for human movement and
-  may trip statistical checks even on legal input. Expect tuning work.
-* **Azalea's tick loop** may not accept external driving, which matters for the
-  4x/8x accelerated testing plan. Needs a spike before it can be relied on.
-* **"Forever"** requires every cache to be bounded. `Perception` has
-  `forget_stale`/`cap_size`; the other stores are not written yet.
+1. **Prove a live join.** Everything above it is worthless without this. Needs a
+   networked host and nightly Rust.
+2. **Run Grim** against a legal 1x session and assert zero flags.
+3. **Improve ore search** so 24 raw iron from a seeded world is reliable.
+4. **Soak**: 8 hours unattended, watch RSS and stalls.
+5. Only then: diamonds, the Nether, and the rest of "forever".

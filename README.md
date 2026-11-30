@@ -26,11 +26,16 @@ and covered by tests rather than promised in prose:
 
 **Read `docs/STATUS.md` first.** This project was built once in full and the
 working copy was destroyed when the host sandbox was recycled. It is being
-rebuilt; eight of nine components exist today with **367 passing tests**, and
-progression is now proven end to end in the headless simulator. The only missing
-piece is the live client, `apps/bot`, which has never been written.
+rebuilt. All nine components now exist with **420 passing tests**, and progression
+to **full iron armour** is proven end to end in the headless simulator on every
+supported Minecraft version.
 
-Nothing here has run against a live server yet.
+**The bot has still never joined a live server.** The environment it was built in
+has no DNS and no raw TCP, so no Minecraft server is reachable. `apps/bot` contains a
+tested session layer and a live transport that has never been executed. Read
+`docs/STATUS.md` before believing anything about real gameplay.
+
+Nothing here has run against a live server yet, and that is the largest open item.
 
 The most valuable artefacts in this repository are the documents, because they
 capture knowledge that cost real debugging time to acquire:
@@ -89,9 +94,13 @@ cd apps/bot && cargo build --release
 
 ## Target versions
 
-* Minecraft **26.1** (matches `azalea 0.16.x`, which supports one version at a
-  time).
-* The harness boots a real vanilla 26.1 server, which requires **JDK 25**.
+The knowledge layer covers the popular survival eras — **1.8, 1.12.2, 1.16.5, 1.17
+and 1.18+** — with the differences pinned by tests: iron ore drops the ore block
+before 1.17 and `raw_iron` after, attack cooldowns exist only from 1.9, and the ore
+band and mine depth differ. See `docs/CONFORMANCE.md` §D.
+
+The live client targets **26.1** (matching `azalea 0.16.x`, which supports one
+version at a time and needs a nightly toolchain).
 
 ## Licence
 

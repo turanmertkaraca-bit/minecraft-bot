@@ -382,9 +382,23 @@ illegal actions, otherwise it cannot catch violations.
 
 ---
 
-## `apps/bot` (never written)
+## `apps/bot` (written — session layer tested, live transport never run)
 
-Nested workspace. Only crate allowed to depend on `azalea`.
+Nested workspace. Only crate allowed to depend on `azalea`, and only behind an
+off-by-default `live` feature. **Read `docs/STATUS.md` first**: azalea 0.16 needs a
+**nightly** toolchain (simdnbt uses `#![feature]`), pulls 891 crates, and nothing here
+has ever been compiled against it or run against a server.
+
+The crate is split so the untestable part is as small as possible:
+
+* `session.rs` — join, lobby, ask-a-human, backoff, death/respawn. Pure logic over
+  `Transport` frames. **Tested** (25 unit + 6 integration).
+* `transport.rs` — the one trait that touches the network, plus a full in-memory
+  fake so tests never need a socket.
+* `adapter.rs` — `WorldView` over a transport, and `MotorOutput` → network input.
+  It does **not** re-quantise the angle: `mc-body` already put it on the mouse
+  lattice, and a second quantiser is a second place for that rule to rot.
+* `live.rs` — the azalea shell, `cfg(feature = "live")`, never executed.
 
 ```rust
 struct AzaleaWorld<'a> { /* client handle */ }
@@ -402,19 +416,31 @@ tick.
 Open question to spike first: **can azalea's tick loop be driven externally?**
 Accelerated (4x/8x) testing depends on it, and it may need a vendored patch.
 
+### What a live run actually needs
+
+1. Outbound TCP 25565 and DNS (this environment has neither).
+2. A nightly toolchain: `cargo build --features live`.
+3. A vanilla 26.1 server + Grim v2.3.74 (see `harness/setup-server.sh`).
+4. Watch the first join. The session logs `Joined`; if it lands in a lobby it chats
+   rather than mining, which is the behaviour to check first.
+
 ---
 
 ## Order of work
 
-1. ~~`mc-conformance`~~ — **done.** 98 tests; see `CONFORMANCE.md`.
-2. ~~`mc-body`~~ — **done.** 58 tests; all three fixes carried and pinned.
-3. ~~`mc-brain`~~ — **done.** 55 tests; `approach_or_dig` and a working refusal guard.
-4. ~~`apps/sim`~~ — **done.** 26 tests; drop-ordering fix carried.
-5. ~~**Prove progression in the sim**~~ — **done**, to raw iron.
-   `apps/sim/tests/progression.rs` asserts it on the inventory.
-6. `apps/bot` + live harness. **Not started** — the only remaining component.
+1. ~~`mc-conformance`~~ — **done.** 104 tests; see `CONFORMANCE.md`.
+2. ~~`mc-body`~~ — **done.** 62 tests; all three fixes carried and pinned.
+3. ~~`mc-brain`~~ — **done.** 71 tests; `approach_or_dig`, a working refusal guard,
+   and `situation` for lobbies.
+4. ~~`apps/sim`~~ — **done.** 39 tests; drop-ordering fix carried.
+5. ~~**Prove progression in the sim**~~ — **done**, to **full iron armour**
+   (`apps/sim/tests/armour.rs`) and on every supported version
+   (`apps/sim/tests/versions.rs`).
+6. `apps/bot` — **session layer done and tested (31); live transport written but
+   never run.** The remaining work is a live join, which needs network access this
+   environment does not have (see `STATUS.md`), then Grim, then a soak.
 
-### Notes for whoever picks up `apps/bot`
+### Notes for whoever picks up the live join
 
 * `AgentLoop` is the reference composition. The live client replaces `World` with an
   Azalea `WorldView`, `PlayerSim` with the real player, and keeps steps 3–6 identical.

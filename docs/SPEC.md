@@ -76,7 +76,7 @@ mc-types        no deps            math, angles, ids, mouse lattice
    |
 mc-belief       -> mc-types        Belief, Perception, Inventory, BaseState
    |
-mc-knowledge    -> mc-types        registry, break times, recipes
+mc-knowledge    -> mc-types        registry, break times, recipes, versions
    |
 mc-perception   -> belief          WorldView -> Belief updates    [sees the world]
    |
@@ -88,6 +88,7 @@ mc-brain        -> belief, knowledge   decide(&Belief) -> Decision [blind]
    |
 apps/sim        -> all of the above    headless loop + physics
 apps/bot        -> all + azalea        live client (nested workspace)
+                                       session FSM + transport adapter
 ```
 
 Note the two arrows that matter: `mc-perception` is the only crate that reads the
@@ -175,6 +176,18 @@ Reflex priority (each pre-empts work, first match wins):
 lava underfoot/in contact → creeper in blast range → drowning → low health with a
 hostile → hostile in melee (fight if armed, else flee) → ranged attacker at
 medium range → starvation.
+
+## Noticing you cannot play
+
+Before any of that, the brain checks whether it is somewhere it can play at all. A
+lobby, adventure mode, the void, or a minute without progress produces
+`Intent::AwaitHuman`, which pre-empts reflexes and progression. The check
+(`mc-brain::situation`) is a pure function of `Belief` plus the brain's own history,
+so it obeys the same blindness rules as everything else — the agent does not need to
+understand a server plugin to know it should stop and ask.
+
+`apps/bot` is the layer that turns "I need help" into a chat line, rate-limited like a
+person: ask, wait, ask again with more context, then give up rather than spam.
 
 ## Persistence
 

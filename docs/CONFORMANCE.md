@@ -59,6 +59,8 @@ run pass breaks a test.
 | B5 | No idle frames | `idle_tick_ratio ∈ [0.02, 0.95]` | **auto** — `never_idling_fails`, `almost_always_idle_fails`, `a_human_idle_ratio_passes` |
 | B6 | Nuker (block rate) | `digs_per_100_ticks ≤ 40` | **auto** — `nuker_rate_fails`, `human_dig_rate_passes` |
 | B7 | Timer / perfect cadence | `action_interval_coefficient_of_variation ≥ 0.02` | **auto** — `perfectly_periodic_intervals_fail`, `jittered_intervals_pass`, `interval_stat_is_in_the_documented_band` |
+| B7b | Metronome combat | `attack_interval_coefficient_of_variation ≥ 0.02` | **auto** — `a_metronome_attack_cadence_is_caught`, `a_human_attack_cadence_passes`, `no_attacks_is_not_a_failure` |
+| B7c | Item teleporting to hand | `mean_ticks_between_hotbar_switches ≥ 0.5` | **auto** — `instant_hotbar_switching_is_caught`, `a_human_hotbar_cadence_passes` |
 | B8 | Zero reaction time | first action after a sampled delay ≥ 120 ms | **planned** — belongs to `mc-body::ReactionModel` (the floor is a property of the profile, not the audit). `tellcheck` can confirm it from a timestamped log once `mc-body` emits one |
 | B9 | Perfectly straight paths | lateral wobble present; no zero-variance heading | **planned** — belongs to `mc-body::walk` (`WalkProfile::wobble`, waypoint slack). `turn_std_dev_deg` gives a coarse proxy today |
 | B10 | Grim: reach, fastbreak, rotation, timer, NoFall, scaffold | run real Grim | **live** |
@@ -92,7 +94,40 @@ target cannot be *named*, let alone approved.
 C3 off and leaves A1/A11–A13/A16/B4 untouched
 (`open_face_rule_is_ours_and_can_be_lifted`).
 
-## D. Known deviations and deliberate choices
+## D. Version matrix
+
+The same rules apply on every supported release, but three things genuinely differ
+and are pinned by `mc-knowledge::version` and `apps/sim/tests/versions.rs`.
+
+| # | Rule | 1.8 / 1.12.2 / 1.16.5 | 1.17+ | Where |
+|---|---|---|---|---|
+| V1 | Iron ore drops | the ore **block** | `raw_iron` | `drops_for`, `iron_drops_the_right_item_on_each_era` |
+| V2 | Attack cooldown | **none** (1.8) / ~13 ticks (1.9+) | ~13 ticks for a sword | `attack_cooldown_ticks`, `a_1_8_attack_does_not_wait_for_a_cooldown` |
+| V3 | Iron ore band | y 5–60 | y −24–56 | `iron_band`, `preferred_mine_y_is_sane_per_era` |
+| V4 | Block names | `grass`, `grass_path` pre-flattening | `grass_block`, `dirt_path` | `block_name_for`, `block_renames_track_the_flattening` |
+| V5 | Blocks that must not be used | `deepslate*`, `cave_air` absent before their release | present | `no_version_assumes_blocks_from_the_future` |
+| V6 | Entity reach | 3.0 | 3.0 | `reach_is_unchanged_across_the_versions_we_support` |
+
+Nothing in the loop assumes a block or item from a later release; asking for one
+returns `None` rather than silently aliasing to stone.
+
+## E. Session behaviour (ours, not vanilla's)
+
+When the agent cannot play — a lobby, adventure mode, the void, a stall — it stops and
+asks a human rather than grinding. That is not a conformance rule, it is the
+difference between a bot that is useful on a strange server and one that is noise.
+
+| Behaviour | Where | Status |
+|---|---|---|
+| Notice a lobby / build terrain | `mc-brain::situation` | **auto** — `a_lobby_makes_the_agent_ask_for_help`, `the_agent_asks_for_help_in_a_lobby_instead_of_mining_it` |
+| Notice adventure mode | `situation` + adapter `can_dig` | **auto** — `an_adventure_mode_server_makes_the_agent_ask_for_help` |
+| Notice the void / repeated warps / a stall | `situation` | **auto** — `falling_for_three_seconds_is_the_void`, `repeated_teleports_are_detected`, `a_long_stall_is_detected_and_progress_clears_it` |
+| Ask once, then wait, then give up | `apps/bot::session` | **auto** — `a_lobby_makes_the_session_ask_exactly_once_then_wait`, `asking_for_help_never_spams_chat` |
+| Back off and retry a dropped connection | `session` | **auto** — `a_dropped_connection_is_retried_with_backoff_not_a_hot_loop` |
+| Do not ask during normal survival | `situation` | **auto** — `the_agent_does_not_ask_for_help_in_normal_survival` |
+| Behave correctly on a real server | `apps/bot` live transport | **live** — never executed |
+
+## F. Known deviations and deliberate choices
 
 | Item | Choice | Why |
 |---|---|---|
@@ -100,6 +135,8 @@ C3 off and leaves A1/A11–A13/A16/B4 untouched
 | Jumping | probabilistic, low rate | but players do hop a lot |
 | Rotation cap | 110°/tick self-imposed | vanilla allows more; a human cannot |
 | Break time | exact vanilla, no bonus | the server would reject faster |
+| Attack timing | cooldown + random lateness | a player is never exactly on the cooldown tick |
+| Versions | 1.8, 1.12.2, 1.16.5, 1.17, 1.18+ | reach and break times are unchanged; drops, cooldown and mine depth are not |
 | View cone | 102° horizontal | matches a 16:9 screen at default FOV |
 | Lattice tolerance | scales with `|angle|` (`4·ε·max`) | a fixed `1e-5` rejects 0.9% of *legal* turns recovered from `f32` absolutes — see FINDINGS #1a |
 | Idle cadence | measured from idle-tick gaps | the documented log carries no per-action timestamps; `mc-body` will and can call `interval_variance_is_human` directly |
@@ -107,11 +144,16 @@ C3 off and leaves A1/A11–A13/A16/B4 untouched
 ## How to run
 
 ```sh
-cargo test --workspace                      # A + B1–B7 + C1–C3
+cargo test --workspace                      # A + B + C + D
+cargo test -p mcbot-sim --test armour       # full iron armour, end to end
+cargo test -p mcbot-sim --test versions     # the multi-version matrix
+cargo test -p mcbot-sim --test lobby        # notices a lobby and asks for help
 cargo test -p mc-conformance                # the rules and tellcheck in isolation
-cargo test -p mc-conformance --test api     # the documented API, as mc-body sees it
-# live, once the bot adapter exists:
-#   seed a vanilla 26.1 server + Grim, run 1x, assert zero flags
+(cd apps/bot && cargo test)                 # the session layer (no network needed)
+
+# live, once a networked host is available (see STATUS.md):
+#   nightly toolchain; cd apps/bot && cargo build --features live
+#   seed a vanilla 26.1 server + Grim v2.3.74, run 1x, assert zero flags
 ```
 
 Zero is the passing score, not "low": `ActionLog::is_clean()` and

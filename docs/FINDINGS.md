@@ -416,7 +416,49 @@ failure path, not by calling the increment directly.
 
 ---
 
-## 18. Testing approach that actually caught bugs
+## 18. Bounded memory vs. multi-tick actions
+
+**The problem.** The agent began a dig, which takes 60 ticks for a log. While it was
+mid-dig, `Perception::cap_size` evicted the target block — and the open face it was
+mining through — to keep memory flat. On the next tick the body re-validated the dig
+and refused it as *"digging a block that was never observed"*, a C2 violation, for an
+action that was perfectly legal when it started.
+
+This only appears with all three of bounded memory, multi-tick actions and
+per-tick re-validation, which is why no unit test of any one of them caught it.
+
+**The cure.** Pin the in-flight dig target and its open neighbours for as long as the
+dig is running: re-assert them into the belief each tick, before the cap runs. The
+lesson generalises — **anything that must stay true for the duration of an action has
+to be protected from the memory policy**, not just re-checked against it.
+
+**Detection.** "A legal action became illegal without the world changing" is the
+signature. If re-validation fails and nothing moved, suspect eviction.
+
+---
+
+## 19. A skill that is unbuildable is not a skill you have
+
+**The problem.** `apps/bot` depends on azalea. azalea 0.16 pulls `simdnbt`, which
+uses `#![feature(...)]` and therefore **refuses to compile on stable** (`E0554`). It
+also pulls 891 crates. Neither fact is visible until you try, and both are expensive
+to discover.
+
+**What was done.** A nightly toolchain was installed from dist tarballs (the same
+method as stable) and the build started; the 2 GB cap and session limits killed it,
+which is FINDINGS #12's "long builds get reaped" showing up again. The live transport
+is therefore kept behind an off-by-default `live` feature, written against the
+documented API, and **never executed**. The session logic it feeds is transport-
+agnostic, so it is tested against a fake.
+
+**The lesson, stated plainly.** A dependency you cannot build in your environment is
+a claim you cannot make. Put the untestable part in the thinnest possible shell,
+document that it is untested, and make sure the part that *is* tested does not depend
+on it.
+
+---
+
+## 20. Testing approach that actually caught bugs
 
 * Pin **published vanilla numbers** in tests (break-time table, armour ingot
   costs, harvest tiers) rather than asserting internal consistency.
