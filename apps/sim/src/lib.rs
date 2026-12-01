@@ -30,10 +30,12 @@
 
 pub mod agent;
 pub mod player;
+pub mod replay;
 pub mod world;
 
 pub use agent::{AgentLoop, TickRecord};
 pub use player::PlayerSim;
+pub use replay::{Frame, Meta, Recording};
 pub use world::World;
 
 pub use mc_belief::BlockPos;

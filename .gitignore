@@ -13,3 +13,6 @@ harness/server/cache/
 harness/server/eula.txt
 .toolchain/
 .DS_Store
+# Recordings are generated artefacts: make them with
+#   cargo run -p mcbot-sim --bin record -- out/session.jsonl
+out/

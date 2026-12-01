@@ -80,6 +80,12 @@ impl World {
     }
 
     /// Count blocks with a given id.
+    /// Every block, for the replay recorder. Sorted by position, so a replay is
+    /// byte-identical for a given world.
+    pub fn blocks(&self) -> impl Iterator<Item = (&BlockPos, &BlockId)> {
+        self.blocks.iter()
+    }
+
     pub fn count(&self, id: &str) -> usize {
         let id = BlockId::new(id);
         self.blocks.values().filter(|b| **b == id).count()

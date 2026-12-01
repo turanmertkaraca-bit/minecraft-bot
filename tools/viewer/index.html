@@ -1,0 +1,491 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>mcbot replay</title>
+<style>
+  :root {
+    --bg: #14161a; --panel: #1c1f26; --line: #2c313b;
+    --text: #d7dce5; --dim: #7c8798; --accent: #6cc4ff;
+    --wood: #8a5a2b; --leaf: #3f7d3a; --stone: #6e737d; --dirt: #6b4e33;
+    --grass: #4c8a3f; --ore: #d8c07a; --lava: #d9541f; --water: #2f5fd0;
+    --placed: #b06ce0;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 13px/1.45 ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    display: grid; grid-template-columns: 1fr 340px; height: 100vh;
+  }
+  #stage { position: relative; display: flex; align-items: center; justify-content: center; }
+  canvas { display: block; }
+  #side { border-left: 1px solid var(--line); background: var(--panel); overflow-y: auto; }
+  h1 { font-size: 13px; letter-spacing: .12em; text-transform: uppercase; color: var(--dim);
+       margin: 0; padding: 14px 16px 10px; border-bottom: 1px solid var(--line); }
+  .block { padding: 12px 16px; border-bottom: 1px solid var(--line); }
+  .row { display: flex; justify-content: space-between; gap: 10px; }
+  .k { color: var(--dim); }
+  .v { color: var(--text); text-align: right; }
+  .big { font-size: 15px; color: var(--accent); }
+  #reason { color: #b9c4d4; min-height: 2.9em; }
+  #bar { position: absolute; left: 0; right: 0; bottom: 0; padding: 10px 14px;
+         background: linear-gradient(transparent, rgba(20,22,26,.92) 30%);
+         display: flex; gap: 12px; align-items: center; }
+  input[type=range] { flex: 1; accent-color: var(--accent); }
+  button { background: var(--panel); color: var(--text); border: 1px solid var(--line);
+           border-radius: 5px; padding: 5px 11px; cursor: pointer; font: inherit; }
+  button:hover { border-color: var(--accent); color: var(--accent); }
+  button.on { background: #263140; border-color: var(--accent); color: var(--accent); }
+  .legend { display: flex; flex-wrap: wrap; gap: 4px 10px; }
+  .sw { display: inline-flex; align-items: center; gap: 5px; }
+  .dot { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
+  #drop { position: absolute; inset: 0; display: flex; align-items: center;
+          justify-content: center; flex-direction: column; gap: 10px;
+          color: var(--dim); font-size: 14px; }
+  #drop.drag { background: rgba(108,196,255,.08); outline: 2px dashed var(--accent); outline-offset: -18px; }
+  .bad { color: #ff7a7a; } .good { color: #7fd18a; }
+  #stats .row { padding: 2px 0; }
+  .hint { color: var(--dim); padding: 10px 16px; font-size: 12px; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="cv"></canvas>
+  <div id="drop">
+    <div>drag a <b>.jsonl</b> recording here</div>
+    <div class="hint">make one with:<br><code>cargo run -p mcbot-sim --bin record -- out/session.jsonl</code></div>
+  </div>
+  <div id="bar">
+    <button id="play">play</button>
+    <input id="seek" type="range" min="0" max="0" value="0">
+    <span id="tlabel" class="k">t 0</span>
+    <button id="spd">1×</button>
+  </div>
+</div>
+<div id="side">
+  <h1>mcbot replay</h1>
+  <div class="block">
+    <div class="row"><span class="k">tick</span><span class="v big" id="tick">–</span></div>
+    <div class="row"><span class="k">milestone</span><span class="v" id="ms">–</span></div>
+    <div class="row"><span class="k">intent</span><span class="v" id="intent">–</span></div>
+    <div class="row"><span class="k">activity</span><span class="v" id="act">–</span></div>
+    <div class="row"><span class="k">position</span><span class="v" id="pos">–</span></div>
+  </div>
+  <div class="block">
+    <div class="k" style="margin-bottom:6px">why</div>
+    <div id="reason">–</div>
+  </div>
+  <div class="block">
+    <div class="k" style="margin-bottom:6px">inventory</div>
+    <div id="inv" class="dim">–</div>
+  </div>
+  <div class="block">
+    <div class="k" style="margin-bottom:8px">blocks</div>
+    <div class="legend" id="legend"></div>
+  </div>
+  <div class="block">
+    <div class="k" style="margin-bottom:6px">run</div>
+    <div id="stats"></div>
+  </div>
+  <div class="hint">space = play/pause &nbsp; ←/→ = step &nbsp; drag = orbit &nbsp; wheel = zoom</div>
+</div>
+<script>
+"use strict";
+// A tiny isometric voxel renderer for the simulator's replay format.
+//
+// It reads the JSONL written by `mcbot_sim::replay`, so it needs no build step and
+// no network: open this file, drop a recording on it. The camera follows the agent
+// and can be orbited, which is the point — you are watching what the agent *saw and
+// did*, tick by tick, with the reason for each decision on the right.
+
+const C = {
+  air: null, grass_block: "#4c8a3f", dirt: "#6b4e33", stone: "#6e737d",
+  cobblestone: "#5f646d", sand: "#cbbd8a", gravel: "#7d7a76",
+  oak_log: "#8a5a2b", birch_log: "#c9c2a8", spruce_log: "#5d4225",
+  oak_leaves: "#3f7d3a", oak_planks: "#b58a4f", stick: "#b58a4f",
+  crafting_table: "#a2793f", furnace: "#5a5f68", chest: "#a4762f",
+  torch: "#ffcf5c", coal_ore: "#4a4a4f", iron_ore: "#d8c07a",
+  deepslate_iron_ore: "#b0a06a", diamond_ore: "#7fe6d8", gold_ore: "#e0c03a",
+  bedrock: "#2b2d33", water: "#2f5fd0", lava: "#d9541f",
+  smooth_quartz: "#e6e2da", smooth_stone: "#9a9a96", white_stained_glass: "#cfe9f5",
+  white_concrete: "#dcdcdc", glass: "#bcd8e6", stone_bricks: "#777c86",
+  _placed: "#b06ce0", _default: "#7b6f8c",
+};
+const MAYBE_AIR = new Set(["air", "cave_air", "void_air"]);
+
+const cv = document.getElementById("cv"), ctx = cv.getContext("2d");
+let rec = null, frames = [], t = 0, playing = false, speed = 1, last = 0;
+// The world *as it is at frame t*: the initial map plus every break and place up to
+// here. Keeping this live is what makes the replay show the agent changing the world
+// rather than a static map with a dot moving through it.
+let liveWorld = new Map();
+let liveInv = null;
+let appliedTo = -1;
+
+/** Bring `liveWorld` up to frame `target`, applying or reverting deltas. */
+function syncWorld(target) {
+  if (!rec) return;
+  if (target < appliedTo || appliedTo < 0) {
+    // Rewinding: rebuild from the initial snapshot. Runs, in practice, are short
+    // enough that this is instant and it cannot drift out of sync.
+    liveWorld = new Map(rec.world);
+    liveInv = null;
+    appliedTo = -1;
+  }
+  for (let i = appliedTo + 1; i <= target; i++) {
+    const f = frames[i];
+    if (!f) break;
+    if (f.inv) liveInv = f.inv;
+    if (f.b) for (const s of f.b) {
+      const pos = s.split("=")[0];
+      liveWorld.delete(pos);
+    }
+    if (f.p) for (const s of f.p) {
+      const [pos, item] = s.split("=");
+      liveWorld.set(pos, item);
+    }
+  }
+  appliedTo = target;
+}
+let yaw = -0.7, pitch = 0.62, zoom = 1, follow = true;
+let camChase = false;
+
+// ---------------------------------------------------------------- parsing
+function parseJSONL(text) {
+  const world = new Map();
+  let frames = [];
+  for (const line of text.split("\n")) {
+    if (!line) continue;
+    let o;
+    try { o = JSON.parse(line); } catch { continue; }
+    if (o.type === "world") {
+      for (const b of o.blocks) world.set(b[0] + "," + b[1] + "," + b[2], b[3]);
+    } else if (o.type === "t") {
+      frames.push(o);
+    } else if (o.type === "summary") {
+      rec.summary = o;
+    } else if (o.type === "meta") {
+      rec.meta = o;
+    }
+  }
+  return { world, frames };
+}
+
+function load(text, name) {
+  const parsed = parseJSONL(text);
+  if (!parsed.frames.length) { alert("no frames in that file"); return; }
+  rec = { name: name || "recording", summary: null, meta: null };
+  rec.world = parsed.world;
+  liveWorld = new Map(rec.world);
+  liveInv = null;
+  appliedTo = -1;
+  frames = parsed.frames;
+  document.getElementById("drop").style.display = "none";
+  buildLegend();
+  document.getElementById("seek").max = frames.length - 1;
+  renderStats();
+  apply(0);
+  sizeCanvas();
+  draw();
+}
+
+// ---------------------------------------------------------------- geometry
+// Isometric projection. World (x, y, z) -> screen. y is up in Minecraft, so it maps
+// to screen -y; x and z fan out at 45 degrees each.
+const TILE = 14;
+function project(x, y, z, cam) {
+  const dx = x - cam.x, dy = y - cam.y, dz = z - cam.z;
+  const cy = Math.cos(yaw), sy = Math.sin(yaw);
+  const rx = dx * cy - dz * sy;
+  const rz = dx * sy + dz * cy;
+  const cp = Math.cos(pitch), sp = Math.sin(pitch);
+  const sx = rx * TILE * zoom;
+  const sy2 = (-dy * TILE * cp + rz * TILE * sp) * zoom;
+  return [sx, sy2];
+}
+
+function blockColor(id, placed) {
+  if (placed) return C._placed;
+  const k = (id || "").replace("minecraft:", "");
+  if (k in C) return C[k];
+  if (MAYBE_AIR.has(k)) return null;
+  if (k.includes("leaves")) return C.oak_leaves;
+  if (k.includes("log")) return C.oak_log;
+  if (k.includes("glass")) return C.white_stained_glass;
+  if (k.includes("quartz")) return C.smooth_quartz;
+  if (k.includes("ore")) return C.iron_ore;
+  if (k.includes("planks")) return C.oak_planks;
+  return C._default;
+}
+
+function shade(hex, f) {
+  const n = parseInt(hex.slice(1), 16);
+  const r = Math.min(255, Math.round(((n >> 16) & 255) * f));
+  const g = Math.min(255, Math.round(((n >> 8) & 255) * f));
+  const b = Math.min(255, Math.round((n & 255) * f));
+  return `rgb(${r},${g},${b})`;
+}
+
+// ---------------------------------------------------------------- drawing
+let cam = { x: 0, y: 0, z: 0 };
+
+function visibleBlocks(cam) {
+  // Only draw near the camera, and only the outer shell of what is left: interior
+  // blocks are invisible from outside and drawing them is what makes naive voxel
+  // viewers crawl. 12 blocks of radius is plenty for a replay.
+  const R = 13;
+  const out = [];
+  for (const [key, id] of liveWorld) {
+    const [x, y, z] = key.split(",").map(Number);
+    if (Math.abs(x - cam.x) > R || Math.abs(z - cam.z) > R) continue;
+    if (Math.abs(y - cam.y) > R) continue;
+    const col = blockColor(id, false);
+    if (!col) continue;
+    // Cull fully-enclosed blocks.
+    let exposed = false;
+    for (const [ox, oy, oz] of NEIGH) {
+      const nid = liveWorld.get((x + ox) + "," + (y + oy) + "," + (z + oz));
+      if (!nid || MAYBE_AIR.has(nid.replace("minecraft:", ""))) { exposed = true; break; }
+    }
+    if (!exposed && frames.length > 1) continue;
+    out.push([x, y, z, col]);
+  }
+  return out;
+}
+const NEIGH = [[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]];
+
+function poly(pts, fill, stroke) {
+  ctx.beginPath();
+  ctx.moveTo(pts[0][0], pts[0][1]);
+  for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+  ctx.closePath();
+  ctx.fillStyle = fill; ctx.fill();
+  if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = 1; ctx.stroke(); }
+}
+
+function drawCube(x, y, z, col, cam) {
+  // Top face, then the two faces that are visible from this yaw.
+  const p = (a, b, c) => project(x + a, y + b, z + c, cam);
+  const s = 0.5;
+  // Paint the top plus the two side faces that actually face the camera. Hardcoding
+  // +X/+Z painted a back face over the top whenever the camera orbited past an axis.
+  const top = [p(-s, .5, -s), p(s, .5, -s), p(s, .5, s), p(-s, .5, s)];
+  const ex = Math.sin(yaw) > 0 ? s : -s;   // the x face toward the camera
+  const ez = Math.cos(yaw) > 0 ? s : -s;   // the z face toward the camera
+  const xf = [p(ex, -.5, -s), p(ex, .5, -s), p(ex, .5, s), p(ex, -.5, s)];
+  const zf = [p(-s, -.5, ez), p(s, -.5, ez), p(s, .5, ez), p(-s, .5, ez)];
+  poly(top, shade(col, 1.06), "rgba(0,0,0,.22)");
+  poly(xf, shade(col, 0.82), "rgba(0,0,0,.22)");
+  poly(zf, shade(col, 0.66), "rgba(0,0,0,.22)");
+}
+
+function draw() {
+  if (!rec) return;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = "#14161a";
+  ctx.fillRect(0, 0, cv.width, cv.height);
+  const f = frames[t] || frames[frames.length - 1];
+
+  cam = follow ? { x: f.x, y: f.y, z: f.z } : cam;
+  // Work in CSS pixels; the DPR scale makes that crisp on a retina screen.
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.translate(cssW / 2, cssH / 2 + 40);
+
+  // Depth sort must use the *actual* view direction, or occlusion is effectively
+  // random at most camera angles. The projection's toward-camera axis is
+  // d = (sin(yaw)cos(pitch), sin(pitch), cos(yaw)cos(pitch)); sort by the dot
+  // product with it, far first.
+  const d = [
+    Math.sin(yaw) * Math.cos(pitch),
+    Math.sin(pitch),
+    Math.cos(yaw) * Math.cos(pitch),
+  ];
+  const blocks = visibleBlocks(cam);
+  // Blocks placed on this tick get a highlight, but still participate in the depth
+  // sort — painting them afterwards on top of everything looked flat and wrong.
+  if (f.p) for (const s of f.p) {
+    const [x, y, z] = s.split("=")[0].split(",").map(Number);
+    blocks.push([x, y, z, C._placed]);
+  }
+  blocks.sort(
+    (a, b) => (a[0] * d[0] + a[1] * d[1] + a[2] * d[2])
+            - (b[0] * d[0] + b[1] * d[1] + b[2] * d[2]),
+  );
+  for (const [x, y, z, col] of blocks) drawCube(x, y, z, col, cam);
+
+  // Placed blocks and the current dig target are highlighted so you can see the
+  // agent's *intent*, not just its position.
+  // The agent. A small capsule plus a look ray.
+  const px = project(f.x, f.y + 0.9, f.z, cam);
+  const bob = Math.sin(t * 0.35) * 0.6 * zoom;
+  ctx.save();
+  ctx.translate(px[0], px[1] + bob);
+  ctx.fillStyle = "#6cc4ff";
+  ctx.beginPath(); ctx.arc(0, -6 * zoom, 4.2 * zoom, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "rgba(108,196,255,.55)";
+  ctx.fillRect(-3.2 * zoom, 0, 6.4 * zoom, 9 * zoom);
+  // Look ray, from the head in the facing direction.
+  const yr = f.yaw * Math.PI / 180;
+  const fx = -Math.sin(yr), fz = Math.cos(yr);
+  const pr = project(f.x + fx * 1.6, f.y + 1.0, f.z + fz * 1.6, cam);
+  ctx.strokeStyle = "rgba(108,196,255,.5)"; ctx.lineWidth = 1.4 * zoom;
+  ctx.beginPath(); ctx.moveTo(0, -6 * zoom); ctx.lineTo(pr[0] - px[0], pr[1] - px[1]); ctx.stroke();
+  ctx.restore();
+
+  // Break effects.
+  if (f.b) for (const s of f.b) {
+    const [x, y, z] = s.split("=")[0].split(",").map(Number);
+    const q = project(x, y, z, cam);
+    ctx.strokeStyle = "#ffd166"; ctx.lineWidth = 1.6;
+    ctx.beginPath(); ctx.arc(q[0], q[1], 8 * zoom, 0, Math.PI * 2); ctx.stroke();
+  }
+}
+
+// ---------------------------------------------------------------- ui
+function apply(i) {
+  if (!frames.length) return;
+  t = Math.max(0, Math.min(frames.length - 1, i));
+  syncWorld(t);
+  const f = frames[t];
+  document.getElementById("seek").value = t;
+  document.getElementById("tlabel").textContent = "t " + f.t;
+  document.getElementById("tick").textContent = f.t;
+  document.getElementById("ms").textContent = f.ms;
+  document.getElementById("intent").textContent = f.i;
+  document.getElementById("act").textContent = f.a;
+  document.getElementById("pos").textContent =
+    `${f.x.toFixed(1)} ${f.y.toFixed(1)} ${f.z.toFixed(1)}`;
+  document.getElementById("reason").textContent = f.r;
+  const inv = document.getElementById("inv");
+  const shown = liveInv;
+  {
+    inv.innerHTML = (shown || []).filter(([, n]) => n > 0)
+      .map(([k, n]) => `<div class="row"><span class="k">${k.replace("minecraft:", "")}</span><span class="v">${n}</span></div>`)
+      .join("") || "–";
+  }
+  draw();
+}
+
+function buildLegend() {
+  const seen = new Set();
+  for (const id of rec.world.values()) seen.add(id.replace("minecraft:", ""));
+  const keys = [...seen].filter(k => blockColor(k, false)).sort().slice(0, 24);
+  document.getElementById("legend").innerHTML = keys.map(k =>
+    `<span class="sw"><span class="dot" style="background:${blockColor(k, false)}"></span>${k}</span>`
+  ).join("");
+}
+
+function renderStats() {
+  const s = rec.summary || {};
+  const el = document.getElementById("stats");
+  const ms = (s.milestones || []).join(" → ") || "–";
+  const viol = (s.violations || []).length;
+  const tell = (s.tell || []).map(([n, v, ok, label]) =>
+    `<div class="row"><span class="k">${n}</span><span class="v ${ok ? "good" : "bad"}">${label}</span></div>`
+  ).join("");
+  el.innerHTML =
+    `<div class="row"><span class="k">milestones</span></div><div style="margin:2px 0 8px">${ms}</div>` +
+    `<div class="row"><span class="k">violations</span><span class="v ${viol ? "bad" : "good"}">${viol}</span></div>` +
+    (tell ? `<div style="margin-top:8px">${tell}</div>` : "");
+}
+
+// ---------------------------------------------------------------- controls
+const playBtn = document.getElementById("play");
+playBtn.onclick = () => {
+  if (!frames.length) return;
+  // Pressing play at the end restarts, rather than looking frozen.
+  if (!playing && t >= frames.length - 1) apply(0);
+  playing = !playing;
+  playBtn.classList.toggle("on", playing);
+  playBtn.textContent = playing ? "pause" : "play";
+  last = performance.now();
+};
+document.getElementById("seek").oninput = e => {
+  if (!frames.length) return;
+  playing = false; playBtn.classList.remove("on"); playBtn.textContent = "play";
+  apply(+e.target.value);
+};
+const spdBtn = document.getElementById("spd");
+const SPEEDS = [1, 2, 4, 8, 20, 60];
+let si = 0;
+spdBtn.onclick = () => { si = (si + 1) % SPEEDS.length; speed = SPEEDS[si]; spdBtn.textContent = speed + "×"; };
+
+let dragging = false, lx = 0, ly = 0;
+cv.parentElement.addEventListener("mousedown", e => { dragging = true; lx = e.clientX; ly = e.clientY; });
+window.addEventListener("mouseup", () => dragging = false);
+window.addEventListener("mousemove", e => {
+  if (!dragging) return;
+  yaw += (e.clientX - lx) * 0.008;
+  pitch = Math.max(0.15, Math.min(1.35, pitch + (e.clientY - ly) * 0.006));
+  lx = e.clientX; ly = e.clientY;
+  draw();
+});
+cv.parentElement.addEventListener("wheel", e => {
+  e.preventDefault();
+  zoom = Math.max(0.35, Math.min(3.5, zoom * (e.deltaY > 0 ? 0.92 : 1.08)));
+  draw();
+}, { passive: false });
+window.addEventListener("keydown", e => {
+  if (!frames.length) return;
+  if (e.code === "Space") { e.preventDefault(); playBtn.click(); }
+  if (e.code === "ArrowRight") { e.preventDefault(); playing = false; apply(t + 1); }
+  if (e.code === "ArrowLeft") { e.preventDefault(); playing = false; apply(t - 1); }
+  if (e.code === "KeyF") {
+    follow = !follow;
+    if (!follow && frames[t]) cam = { x: frames[t].x, y: frames[t].y, z: frames[t].z };
+    draw();
+  }
+});
+
+let dpr = 1, cssW = 800, cssH = 600;
+function sizeCanvas() {
+  const r = cv.parentElement.getBoundingClientRect();
+  dpr = window.devicePixelRatio || 1;
+  cssW = Math.max(320, r.width); cssH = Math.max(320, r.height);
+  cv.width = Math.round(cssW * dpr);
+  cv.height = Math.round(cssH * dpr);
+  cv.style.width = cssW + "px";
+  cv.style.height = cssH + "px";
+  draw();
+}
+window.addEventListener("resize", sizeCanvas);
+
+function tick(now) {
+  if (!playing || !frames.length) { last = now; requestAnimationFrame(tick); return; }
+  const tps = (rec.meta && rec.meta.tick_rate) || 20;
+  const per = 1000 / (tps * speed);
+  // Accumulate rather than reset, so playback rate does not drift, and step several
+  // frames per animation frame so 4x and above are actually faster.
+  let guard = 0;
+  while (now - last >= per && guard++ < 500) {
+    last += per;
+    if (t >= frames.length - 1) {
+      playing = false; playBtn.classList.remove("on"); playBtn.textContent = "play";
+      break;
+    }
+    apply(t + 1);
+  }
+  if (guard >= 500) last = now;
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+
+// ---------------------------------------------------------------- drops
+const drop = document.getElementById("drop");
+window.addEventListener("dragover", e => { e.preventDefault(); drop.classList.add("drag"); });
+window.addEventListener("dragleave", () => drop.classList.remove("drag"));
+window.addEventListener("drop", e => {
+  e.preventDefault(); drop.classList.remove("drag");
+  const f = e.dataTransfer.files[0];
+  if (!f) return;
+  const r = new FileReader();
+  r.onload = () => load(r.result, f.name);
+  r.readAsText(f);
+});
+// Also allow ?file=... when served over http.
+const q = new URLSearchParams(location.search).get("file");
+if (q) fetch(q).then(r => r.text()).then(txt => load(txt, q)).catch(() => {});
+sizeCanvas();
+</script>
+</body>
+</html>
