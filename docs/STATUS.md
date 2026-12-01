@@ -52,6 +52,9 @@ Honest, and unchanged by the amount of code above it:
   never seen a real server.
 * **Grim has never been run against the bot.** It is tuned for human movement; it may
   trip statistical checks even on legal input.
+* **The replay viewer has never been opened in a browser** (there is none here). It
+  was audited instead, which found and fixed ten bugs; the geometry fixes were then
+  checked numerically. Still: nobody has looked at it on a screen.
 * **The live transport has never been compiled.** It is written against azalea
   0.16's documented API behind a `live` feature and cannot be built here (see below).
 * **"Forever" is untested.** Every store is bounded and the sim caps perception, but
@@ -75,6 +78,15 @@ So `apps/bot` is built the only honest way available: the session logic is compl
 tested and transport-agnostic; the azalea adapter is a thin, feature-gated shell that
 has never been executed. Do not describe the bot as able to join a server until
 someone runs it on a network with real access.
+
+### Watching it meanwhile
+
+You can watch the simulator play *now*, which is the next best thing and arguably
+more informative: `cargo run -p mcbot-sim --bin record -- out/wood.jsonl`, then open
+`tools/viewer/index.html` and drop the file on it. Four scenarios are recorded
+(wood, full armour, lobby, and a chosen version), and the viewer shows every tick's
+**reason string** — why the agent did what it did — beside the world. See
+`tools/viewer/README.md`.
 
 ### What a live run needs, in order
 
