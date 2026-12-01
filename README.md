@@ -30,12 +30,15 @@ rebuilt. All nine components now exist with **420 passing tests**, and progressi
 to **full iron armour** is proven end to end in the headless simulator on every
 supported Minecraft version.
 
-**The bot has still never joined a live server.** The environment it was built in
-has no DNS and no raw TCP, so no Minecraft server is reachable. `apps/bot` contains a
-tested session layer and a live transport that has never been executed. Read
-`docs/STATUS.md` before believing anything about real gameplay.
+**No live session has run yet** — but a local vanilla 1.16.5 server was booted and
+accepted a real Minecraft login and Join Game from a hand-written protocol client
+(`docs/LIVE-TEST.md`). What blocked a full session was process lifetime in this
+sandbox, not networking. `apps/bot` contains a tested session layer and a live
+transport that has still never been executed. Read `docs/STATUS.md` before believing
+anything about real gameplay.
 
-Nothing here has run against a live server yet, and that is the largest open item.
+A real server login works; a full played session has not run. That gap is the largest
+open item.
 
 The most valuable artefacts in this repository are the documents, because they
 capture knowledge that cost real debugging time to acquire:

@@ -458,7 +458,32 @@ on it.
 
 ---
 
-## 20. Testing approach that actually caught bugs
+## 20. "No network" was the wrong diagnosis
+
+**The mistake.** I concluded live testing was impossible because this sandbox has no
+DNS and no raw TCP, and wrote it into STATUS. That was true of *outbound* traffic and
+irrelevant to the question: a Minecraft server on **loopback** does not go through the
+egress proxy. `127.0.0.1:25565` was reachable the whole time, and Java was installable
+from a public mirror that the proxy *does* allow.
+
+**What it cost.** A full session of work labelled "cannot be tested" that could have
+been attempted much earlier. The result: a vanilla 1.16.5 server booted
+(`Done (56.120s)!`) and accepted a real login and Join Game.
+
+**The lesson, as a habit.** When you conclude "this cannot be tested here", check the
+*edges* of the claim before writing it down: does it apply to loopback? to a local
+process? to a smaller dependency? "No internet" is not the same as "no networking", and
+"no outbound" is not "no connections".
+
+**The residual truth.** Some things genuinely cannot be done here: processes do not
+survive a tool call (verified with a one-line background loop that logged exactly one
+line), and `RLIMIT_AS` is 2 GB, so a server boots with a razor-thin margin and cannot
+be played against within a single 60-second call. That is a *lifetime* limit, not a
+network one, and it is narrower and more fixable than the claim I originally wrote.
+
+---
+
+## 21. Testing approach that actually caught bugs
 
 * Pin **published vanilla numbers** in tests (break-time table, armour ingot
   costs, harvest tiers) rather than asserting internal consistency.

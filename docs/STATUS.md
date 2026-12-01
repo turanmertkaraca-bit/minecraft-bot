@@ -48,8 +48,11 @@ These are test assertions, not claims:
 
 Honest, and unchanged by the amount of code above it:
 
-* **A live join has never happened.** No test, no script, no manual run. The bot has
-  never seen a real server.
+* **The bot has never played a live session.** It has never *joined*, but a vanilla
+  1.16.5 server has been booted locally and logged into by a hand-written protocol
+  client (`docs/LIVE-TEST.md`): Login Success and Join Game both confirmed, in
+  survival, in `minecraft:overworld`. The bot's own transport has still not been built
+  (azalea needs nightly) and no session has run.
 * **Grim has never been run against the bot.** It is tuned for human movement; it may
   trip statistical checks even on legal input.
 * **The replay viewer has never been opened in a browser** (there is none here). It
@@ -63,10 +66,16 @@ Honest, and unchanged by the amount of code above it:
 
 ## Live client: why there is no join
 
-The environment this was built in has **no DNS and no raw TCP** — all egress goes
-through an HTTP proxy that only permits HTTPS to allow-listed hosts. A Minecraft
-server speaks raw TCP on port 25565, so none is reachable. There is also no Java, so
-a local vanilla server cannot run either.
+**Correction.** An earlier version of this file said no live testing was possible
+here because there is no DNS and no raw TCP. That was wrong: it described *outbound*
+traffic. A server on **loopback** never touches the proxy. Java was installed, a
+vanilla **1.16.5** server was booted (`Done (56.120s)!`), and a **real login and Join
+Game succeeded** against it. See `docs/LIVE-TEST.md` for the evidence.
+
+What actually blocks a full session is narrower and environmental: processes do not
+survive a tool call (verified — a trivial background loop logs one line then dies),
+and `RLIMIT_AS` is 2 GB so the server needs an unusually tight flag set. A real host
+has neither limit.
 
 On top of that, **azalea 0.16 does not build on stable Rust**: it pulls `simdnbt`,
 which uses `#![feature(...)]` and fails with `E0554` on a stable toolchain. It needs
@@ -131,8 +140,9 @@ Established experimentally; do not re-derive.
 |---|---|
 | Rust install | `rustup` **crashes** (16 MB alloc fails). Use dist tarballs + `install.sh --prefix=...`. Stable **1.100.1** in `/usr/local/rust`, nightly **1.102.0** in `/usr/local/rust-nightly`. |
 | Memory limit | `RLIMIT_AS` hard-capped at **2 GB, unraisable**. |
-| Network | **No DNS, no raw TCP.** HTTPS via a proxy only. A Minecraft server is unreachable. |
-| Java | **Not installed**, so no local server. |
+| Network | No DNS, no *outbound* raw TCP (HTTPS via proxy only). **Loopback TCP works**, so a local server is reachable. |
+| Java | Installed: Temurin **JRE 8** (`/opt/jre8`, 1.16.5's target) and **JDK 21** (`/opt/jdk`). Both need `-XX:-UseCompressedClassPointers`. |
+| Local MC server | Vanilla **1.16.5** boots in ~56 s with `-Xms128m -Xmx256m -Xmn64m -Xss256k -XX:+UseSerialGC`. Process lifetime, not memory, is the blocker for a full session. |
 | azalea | 0.16.0+mc26.1 needs **nightly** (simdnbt `#![feature]`), 891 crates. |
 | MC server flags | Vanilla 26.1 boots in ~70 s with `-Xshare:off -XX:-UseClassPointers ...` (see `FINDINGS.md`). |
 | PaperMC | v2 API sunset; use `fill.papermc.io/v3`, versions keyed `26.1.2`. |
@@ -141,8 +151,8 @@ Established experimentally; do not re-derive.
 
 ## Next steps
 
-1. **Prove a live join.** Everything above it is worthless without this. Needs a
-   networked host and nightly Rust.
+1. **Run a live session.** Login is proven (`LIVE-TEST.md`); a *session* needs a host
+   where the server outlives one command. Then nightly Rust for the azalea transport.
 2. **Run Grim** against a legal 1x session and assert zero flags.
 3. **Improve ore search** so 24 raw iron from a seeded world is reliable.
 4. **Soak**: 8 hours unattended, watch RSS and stalls.
