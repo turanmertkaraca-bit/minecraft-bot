@@ -31,11 +31,16 @@ detail: see **Live client** below for why, and what is and is not claimed.
 
 These are test assertions, not claims:
 
-* **Full iron armour, no human input.** `apps/sim/tests/armour.rs` runs wood → planks
-  → table → wooden pickaxe → stone tools → furnace → 24 iron → smelt → iron pickaxe
-  → 24 more iron → all four armour pieces → `Endless`, asserted on the inventory.
-* **Zero conformance violations** over long runs, and every rotation on the mouse
-  lattice (`tellcheck` over the real action log).
+* **Full iron armour, no human input — on 6 of 8 seeds.** `apps/sim/tests/armour.rs`
+  runs the chain end to end; `seeds.rs` runs the *population* and is the honest
+  number. All 8 seeds get tools and ore; the two misses run out of reachable ore,
+  which is the known search weakness, not a rule broken.
+* **Zero conformance violations** over long runs on every seed tested, and every
+  rotation on the mouse lattice (`tellcheck` over the real action log).
+* **Survival is exercised, not just unit-tested.** The sim models hunger,
+  starvation, regeneration, lava burns, drowning and the day-night clock, so the
+  Eat / EscapeLava / Surface / Nightfall reflexes run in composition
+  (`apps/sim/tests/survival.rs`).
 * **Multi-version behaviour.** The same agent code on 1.8, 1.12.2, 1.16.5, 1.17 and
   1.18+, with the differences asserted: pre-1.17 iron ore drops the ore block rather
   than `raw_iron`, attack cooldowns exist only from 1.9, mine depth differs per era.
@@ -63,6 +68,11 @@ Honest, and unchanged by the amount of code above it:
 * **"Forever" is untested.** Every store is bounded and the sim caps perception, but
   an 8-hour soak has not been run.
 * **Only the iron tier.** Diamonds, enchanting and the Nether are not modelled.
+* **Combat is not exercised end to end.** Hostiles can appear in a belief and the
+  Attack intent works in unit tests, but the simulator never spawns a mob, so
+  fight-or-flee has no composition test.
+* **No food source in the world.** The agent eats what it starts with; it does not
+  farm or hunt.
 
 ## Live client: why there is no join
 

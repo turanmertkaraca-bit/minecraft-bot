@@ -496,3 +496,39 @@ network one, and it is narrower and more fixable than the claim I originally wro
   meaningful and makes the blindness test trustworthy.
 * **Violation count must be zero**, not "low". A single repeated violation string
   means a livelock.
+
+---
+
+## 22. One seed is not evidence
+
+**The mistake.** The "full iron armour, proven" claim rested on a single seed with a
+single spawn. It passed, so I wrote it down as proven. It was one sample.
+
+**What a panel of eight found.** Four real defects, none of which the single seed had
+exercised:
+
+1. **`Intent::Equip` was never issued.** The agent mined stone *by hand* — 150 ticks —
+   while carrying a stone pickaxe (23 ticks). Six times slower, and exactly the "bot
+   that does not know how to play" tell. The verb existed, was tested, and was dead.
+2. **Hunger drained ~3x too fast.** The agent starved to death at tick 30 000 holding
+   39 iron.
+3. **`Intent::Eat` did nothing.** The simulator's `complete_intent` had no Eat arm, so
+   food and the item were never consumed. The body animated 32 ticks of chewing.
+4. **Reflexes restarted themselves.** The reflex path cleared the in-flight intent on
+   every tick, so no multi-tick reflex action (Eat = 32 ticks) could ever finish.
+
+**A structural cause behind 3 and 4:** the simulator could not hurt the player at all,
+so *every* survival reflex was unreachable in composition and existed only as a unit
+test against a hand-built `Belief`. Fixing that surfaced two more: the lava and
+drowning reflexes were unreachable because perception starts at eye height and never
+sees the cell you are standing in (contact is now *felt*, not seen), and restocking had
+no exit condition so it ate its own plank stock and re-gathered wood forever.
+
+**The habits.**
+* A claim about behaviour needs a *rate* or a panel, not a passing run. State the
+  denominator: "6 of 8 seeds", not "proven".
+* If a code path needs the *world* to do something to the agent, check the world can
+  do it. A simulator that cannot hurt you makes every defensive reflex untestable.
+* An intent with no effect in the composition layer is worse than a missing one: it
+  looks implemented. Assert the *outcome* (food went up, the item was consumed), not
+  the activity string.
