@@ -80,6 +80,7 @@ pub struct AgentLoop {
     /// Total blocks broken this run, and the value at the last progress note.
     pub blocks_broken: u64,
     last_blocks_broken: u64,
+    last_learned: usize,
     /// The depth at which iron was first found, so the brain can sweep that level
     /// instead of sinking past it.
     pub ore_level: Option<i32>,
@@ -136,6 +137,7 @@ impl AgentLoop {
             last_inv_sig: 0,
             blocks_broken: 0,
             last_blocks_broken: 0,
+            last_learned: 0,
             ore_level: None,
             stone_level: None,
             pending_dig: None,
@@ -185,8 +187,20 @@ impl AgentLoop {
         for (k, v) in &self.notes {
             b.notes.insert(k.clone(), v.clone());
         }
-        if self.player.in_lava(&self.world) {
+        if self.player.in_water {
             b.notes.insert("in_water".into(), "true".into());
+            b.notes.insert("air".into(), self.player.air.to_string());
+            // Feel, not sight: you know you are submerged without looking down.
+            b.notes.insert("submerged".into(), "true".into());
+        }
+        // Time of day advances with the tick, so the Nightfall reflex can fire.
+        b.notes
+            .insert("time_of_day".into(), (self.tick % 24_000).to_string());
+        // Contact feels: a player standing in lava does not need to *look* at it to
+        // know. Without this the EscapeLava reflex can never fire, because the
+        // perception fan starts at eye height and never sees the floor cell.
+        if self.player.in_lava(&self.world) {
+            b.notes.insert("in_lava".into(), "true".into());
         }
         // The spawn surface is the reference for "how deep am I" — the brain needs
         // it to stop digging a vertical shaft into the void.
@@ -236,14 +250,22 @@ impl AgentLoop {
                 inv_sig = (inv_sig ^ b as u64).wrapping_mul(0x100_0000_01b3);
             }
         }
+        // Progress means *any* of: a new milestone, an inventory change, a block
+        // broken, or new terrain learned. That last one matters: a long run of
+        // branch mining learning new cells is progress even if nothing has dropped
+        // yet, and without it the stall watcher fires mid-expedition and the agent
+        // asks a human for help while it is productively mining.
+        let learned = self.perceiver.belief_perception.len();
         if milestone_now > self.last_milestone_seen
             || inv_sig != self.last_inv_sig
             || self.blocks_broken != self.last_blocks_broken
+            || learned != self.last_learned
         {
             self.brain.note_progress(self.tick);
             self.last_milestone_seen = milestone_now;
             self.last_inv_sig = inv_sig;
             self.last_blocks_broken = self.blocks_broken;
+            self.last_learned = learned;
         }
 
         // A dig in flight must not have its target forgotten underneath it. Memory is
@@ -510,6 +532,27 @@ impl AgentLoop {
             }
             Intent::Smelt { recipe, count } => {
                 self.apply_recipe_transaction(recipe, *count, true);
+            }
+            Intent::Eat => {
+                // Eating was a no-op: the body animated 32 ticks of use_item and the
+                // world never credited it, so a hungry agent chewed forever without
+                // gaining food. Consume one food item and restore hunger.
+                const FOODS: &[(&str, f32)] = &[
+                    ("bread", 5.0),
+                    ("cooked_beef", 8.0),
+                    ("cooked_porkchop", 8.0),
+                    ("cooked_chicken", 6.0),
+                    ("apple", 4.0),
+                    ("carrot", 3.0),
+                ];
+                for (name, points) in FOODS {
+                    let item = ItemId::new(*name);
+                    if self.inventory.count(&item) > 0 {
+                        self.inventory.remove(&item, 1);
+                        self.player.food = (self.player.food + points).min(20.0);
+                        break;
+                    }
+                }
             }
             Intent::Equip { item } => {
                 if let Some(slot) = self.inventory.slot_of(item) {

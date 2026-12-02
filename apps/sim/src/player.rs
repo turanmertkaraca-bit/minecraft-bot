@@ -48,6 +48,16 @@ pub struct PlayerSim {
     pub on_ground: bool,
     pub health: f32,
     pub food: f32,
+    /// Accumulated exhaustion toward the next half-drumstick.
+    pub food_exhaustion: f64,
+    regen_accum: u32,
+    starve_accum: u32,
+    lava_accum: u32,
+    drown_accum: u32,
+    /// Breath, in ticks. Vanilla gives 300.
+    pub air: u32,
+    /// Whether the eyes are currently in water.
+    pub in_water: bool,
 }
 
 impl PlayerSim {
@@ -60,6 +70,13 @@ impl PlayerSim {
             on_ground: true,
             health: 20.0,
             food: 20.0,
+            food_exhaustion: 0.0,
+            regen_accum: 0,
+            starve_accum: 0,
+            lava_accum: 0,
+            drown_accum: 0,
+            air: 300,
+            in_water: false,
         }
     }
 
@@ -71,10 +88,47 @@ impl PlayerSim {
         BlockPos::from_vec(self.pos)
     }
 
-    /// Advance one tick of physics.
+    /// Advance one tick of physics, including the hunger/health loop.
+    ///
+    /// The simulator must be able to *hurt* the player, or none of the survival
+    /// reflexes (eat, flee, retreat at night) can ever be exercised end-to-end — they
+    /// would only exist in unit tests of the reflex table.
     pub fn step(&mut self, world: &World, input: &Input, angle: (f32, f32)) {
         self.yaw = angle.0;
         self.pitch = angle.1;
+
+        // Hunger: drains slowly with movement, faster when sprinting.
+        let moving = !input.keys.is_empty();
+        let sprinting = input.keys.contains(&Key::Sprint);
+        // Vanilla exhaustion: ~0.01 per block walked, 0.1 per sprint-jump, 0.005/tick
+        // idle regen cost. 4.0 exhaustion = 1 hunger point, so a walking player loses
+        // a drumstick roughly every 400 ticks — not every 200, which starved the agent
+        // to death mid-expedition.
+        self.food_exhaustion += if sprinting {
+            0.02
+        } else if moving {
+            0.01
+        } else {
+            0.001
+        };
+        while self.food_exhaustion >= 4.0 {
+            self.food_exhaustion -= 4.0;
+            self.food = (self.food - 1.0).max(0.0);
+        }
+        // Fed players regenerate; starving players take damage.
+        if self.food >= 18.0 && self.health < 20.0 {
+            self.regen_accum += 1;
+            if self.regen_accum >= 80 {
+                self.regen_accum = 0;
+                self.health = (self.health + 1.0).min(20.0);
+            }
+        } else if self.food <= 0.0 {
+            self.starve_accum += 1;
+            if self.starve_accum >= 80 {
+                self.starve_accum = 0;
+                self.health = (self.health - 1.0).max(0.0);
+            }
+        }
 
         // Desired horizontal direction from the look yaw, as in vanilla.
         let yaw = (self.yaw as f64).to_radians();
@@ -136,6 +190,41 @@ impl PlayerSim {
         self.move_axis(world, 0, self.velocity.x);
         self.move_axis(world, 1, self.velocity.y);
         self.move_axis(world, 2, self.velocity.z);
+
+        // Environmental damage: lava burns, deep water drowns. Both are things the
+        // reflexes are supposed to rescue the agent from, so the sim has to apply them.
+        if self.in_lava(world) {
+            self.lava_accum += 1;
+            if self.lava_accum >= 10 {
+                self.lava_accum = 0;
+                self.health = (self.health - 4.0).max(0.0);
+            }
+        } else {
+            self.lava_accum = 0;
+        }
+        let eye = BlockPos::new(
+            self.pos.x.floor() as i32,
+            (self.pos.y + EYE_HEIGHT).floor() as i32,
+            self.pos.z.floor() as i32,
+        );
+        let in_water = world
+            .block(&eye)
+            .map(|b| b.path() == "water")
+            .unwrap_or(false);
+        if in_water {
+            self.air = self.air.saturating_sub(1);
+            if self.air == 0 {
+                self.drown_accum += 1;
+                if self.drown_accum >= 20 {
+                    self.drown_accum = 0;
+                    self.health = (self.health - 2.0).max(0.0);
+                }
+            }
+        } else {
+            self.air = 300;
+            self.drown_accum = 0;
+        }
+        self.in_water = in_water;
 
         // Ground check: is *anything* under the player's box solid, and are we not
         // moving upward? Two things were wrong before: it looked only at

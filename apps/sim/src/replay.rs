@@ -27,7 +27,6 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use mc_belief::BlockPos;
-use mc_perception::WorldView;
 
 use crate::agent::{AgentLoop, TickRecord};
 
@@ -110,11 +109,9 @@ impl Recording {
         let mut frames = Vec::new();
         let mut milestones: Vec<String> = Vec::new();
         let mut last_inv: Vec<(String, u32)> = Vec::new();
-        let mut last_tick: u64 = 0;
 
         for _ in 0..max_ticks {
             let rec = sim.step();
-            last_tick = rec.tick;
             let milestone_changed =
                 milestones.last().map(|m| m.as_str()) != Some(rec.milestone.name());
             if milestone_changed {
@@ -143,11 +140,6 @@ impl Recording {
             world,
             frames,
         }
-        .with_last_tick(last_tick)
-    }
-
-    fn with_last_tick(mut self, _t: u64) -> Self {
-        self
     }
 
     /// Serialise to JSONL. Deterministic for a given recording.

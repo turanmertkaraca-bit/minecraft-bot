@@ -54,9 +54,13 @@ pub fn is_night(b: &Belief) -> bool {
 
 /// Evaluate every reflex, returning the highest-priority active one.
 pub fn evaluate(b: &Belief) -> Option<Reflex> {
-    // 1. Lava. In contact, or the block underfoot is lava.
+    // 1. Lava. In contact (the adapter reports this — a player feels it), or the
+    // block underfoot is known lava.
     let feet_block = b.me.feet;
-    if is_lava(b, &feet_block) || is_lava(b, &feet_block.below()) {
+    if b.notes.get("in_lava").map(|v| v == "true").unwrap_or(false)
+        || is_lava(b, &feet_block)
+        || is_lava(b, &feet_block.below())
+    {
         return Some(Reflex::EscapeLava);
     }
 

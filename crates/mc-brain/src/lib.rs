@@ -195,7 +195,13 @@ impl Brain {
         // 1. Reflexes pre-empt everything.
         if let Some(r) = evaluate_reflex(b) {
             let (intent, reason) = self.reflex_intent(b, r);
-            self.in_flight = None;
+            // Do **not** clear the in-flight intent unconditionally. A reflex action
+            // that takes several ticks (Eat is 32) was being restarted every tick,
+            // so it never completed and the agent chewed forever without gaining
+            // food. Only a *change* of intent cancels what is running.
+            if self.in_flight.as_ref().map(|f| &f.intent) != Some(&intent) {
+                self.in_flight = None;
+            }
             return Decision::new(intent, reason, milestone);
         }
 
@@ -764,6 +770,9 @@ impl Brain {
         if b.world.is_open(&below) || mc_knowledge::block_props(id).unbreakable {
             return None;
         }
+        if let Some(d) = self.ensure_tool(b, &below, m) {
+            return Some(d);
+        }
         Some(Decision::new(
             Intent::Dig { target: below },
             format!("{verb} at {below}"),
@@ -1196,8 +1205,14 @@ impl Brain {
     /// fuel. Getting these *before* descending is what stops the agent reaching the
     /// surface-wood it cannot climb back to. A player cuts extra wood before a caving
     /// trip for exactly this reason.
-    const STICKS_BEFORE_MINING: u32 = 8;
-    const PLANKS_BEFORE_MINING: u32 = 8;
+    /// Sticks and planks actually needed by the toolchain before descending.
+    ///
+    /// These were 8 and 8, which is more than the tools consume — so the agent spent
+    /// the mine phase re-gathering wood it had just chopped, and some seeds ran out
+    /// of trees entirely. Derived from what the recipes need: stone pickaxe + axe +
+    /// sword = 6 sticks, plus a furnace and a table's worth of planks.
+    const STICKS_BEFORE_MINING: u32 = 6;
+    const PLANKS_BEFORE_MINING: u32 = 4;
 
     /// Do we need to top up wood supplies before mining?
     fn needs_supplies(&self, b: &Belief) -> bool {
@@ -1220,7 +1235,10 @@ impl Brain {
                 m,
             ));
         }
-        if sticks < Self::STICKS_BEFORE_MINING && planks >= 2 {
+        // Only make sticks from planks we can spare: 2 planks -> 4 sticks, and we
+        // still want planks banked for a table. Without this guard the agent eats its
+        // own plank stock and then has to re-gather wood, forever.
+        if sticks < Self::STICKS_BEFORE_MINING && planks >= 2 + Self::PLANKS_BEFORE_MINING {
             return Some(Decision::new(
                 Intent::Craft {
                     recipe: "stick_from_planks".into(),
@@ -1238,6 +1256,81 @@ impl Brain {
             return self.approach_or_dig(b, LOGS, "restock: more wood", m);
         }
         None
+    }
+
+    /// The tool the agent should be holding for `block`, if it owns one and is not
+    /// already holding it.
+    ///
+    /// This was missing entirely: the agent mined stone *by hand* (150 ticks) while
+    /// carrying a stone pickaxe (23 ticks), which is 6x slower and looks absurd.
+    /// Nothing in the brain ever issued `Equip`.
+    fn tool_to_equip(&self, b: &Belief, block: &mc_types::BlockId) -> Option<ItemId> {
+        let props = mc_knowledge::block_props(block);
+        if props.tool == mc_knowledge::ToolKind::None {
+            return None;
+        }
+        // Best tier first.
+        let candidates: &[&str] = match props.tool {
+            mc_knowledge::ToolKind::Pickaxe => &[
+                "netherite_pickaxe",
+                "diamond_pickaxe",
+                "iron_pickaxe",
+                "stone_pickaxe",
+                "wooden_pickaxe",
+            ],
+            mc_knowledge::ToolKind::Axe => &[
+                "netherite_axe",
+                "diamond_axe",
+                "iron_axe",
+                "stone_axe",
+                "wooden_axe",
+            ],
+            mc_knowledge::ToolKind::Shovel => &[
+                "netherite_shovel",
+                "diamond_shovel",
+                "iron_shovel",
+                "stone_shovel",
+                "wooden_shovel",
+            ],
+            mc_knowledge::ToolKind::Sword => &[
+                "netherite_sword",
+                "diamond_sword",
+                "iron_sword",
+                "stone_sword",
+                "wooden_sword",
+            ],
+            mc_knowledge::ToolKind::Shears => &["shears"],
+            _ => &[],
+        };
+        let held = b.inventory.selected_item().map(|s| s.item.clone());
+        for name in candidates {
+            let item = ItemId::new(*name);
+            if b.inventory.count(&item) == 0 {
+                continue;
+            }
+            // Already holding the right kind at a good enough tier: nothing to do.
+            if let Some(h) = &held {
+                if let Some(hp) = mc_knowledge::tool_props(h) {
+                    if hp.kind == props.tool && hp.tier >= props.min_tier {
+                        return None;
+                    }
+                }
+            }
+            return Some(item);
+        }
+        None
+    }
+
+    /// Ensure the right tool is in hand before `target`. Returns an `Equip` decision
+    /// when a better tool exists.
+    fn ensure_tool(&self, b: &Belief, target: &BlockPos, m: Milestone) -> Option<Decision> {
+        let id = b.block_at(target)?;
+        let want = self.tool_to_equip(b, id)?;
+        Some(Decision::new(
+            Intent::Equip { item: want.clone() },
+            format!("equip {} to mine {}", want.path(), id.path()),
+            m,
+        ))
     }
 
     /// Can the agent afford this recipe `times` over? Pure inventory arithmetic.
@@ -1345,6 +1438,11 @@ impl Brain {
         let (target, distance) = best?;
 
         if distance <= REACH {
+            // Hold the right tool first: mining stone bare-handed is six times
+            // slower and is exactly the "bot that does not know how to play" tell.
+            if let Some(d) = self.ensure_tool(b, &target, m) {
+                return Some(d);
+            }
             return Some(Decision::new(
                 Intent::Dig { target },
                 format!("{verb} at {target} ({distance:.2}m)"),
