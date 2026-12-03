@@ -51,7 +51,16 @@ precise and much narrower than "the network is down":
   anyone to repeat it;
 * the **missing piece is process lifetime**, not networking, not Java, not the bot.
 
-## Reproducing it on a real machine
+## Reproducing it
+
+Two scripts in `harness/` are the whole recipe, checked in so it is not lost:
+
+```sh
+harness/run-1.16.5.sh          # fetch + boot a 1.16.5 server that fits in 2 GB
+python3 harness/mcproto.py 127.0.0.1 25565 mcbot   # exit 0 == a real Join Game
+```
+
+## Reproducing it by hand
 
 ```sh
 # 1. Java 8 (1.16.5's target) and the server

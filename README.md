@@ -26,9 +26,10 @@ and covered by tests rather than promised in prose:
 
 **Read `docs/STATUS.md` first.** This project was built once in full and the
 working copy was destroyed when the host sandbox was recycled. It is being
-rebuilt. All nine components now exist with **420 passing tests**, and progression
-to **full iron armour** is proven end to end in the headless simulator on every
-supported Minecraft version.
+rebuilt. All nine components now exist with **438 passing tests**. The agent reaches
+**full iron armour** end to end in the headless simulator on 6 of 8 seeds and on
+every supported Minecraft version; the two misses run out of reachable ore, which is
+the known search weakness rather than a broken rule.
 
 **No live session has run yet** — but a local vanilla 1.16.5 server was booted and
 accepted a real Minecraft login and Join Game from a hand-written protocol client
